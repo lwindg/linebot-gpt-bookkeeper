@@ -1,0 +1,631 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>帳單對帳 ＆ 漏記補登 · Bookkeeper</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #131c31;
+      --surface-2: #1b2742;
+      --border: #263554;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --subtle: #64748b;
+      --sky: #38bdf8;
+      --emerald: #10b981;
+      --amber: #fbbf24;
+      --rose: #fb7185;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1320px; margin: 0 auto; padding: 20px 20px 64px; }
+    .top-nav {
+      display: flex; align-items: center; gap: 8px;
+      margin-bottom: 16px; padding-bottom: 12px;
+      border-bottom: 1px solid var(--border); flex-wrap: wrap;
+    }
+    .top-nav a {
+      text-decoration: none; color: var(--muted);
+      padding: 7px 14px; border-radius: 10px;
+      font-size: 14px; font-weight: 600;
+      border: 1px solid transparent; transition: all 0.15s;
+    }
+    .top-nav a:hover { background: var(--surface); color: var(--text); border-color: var(--border); }
+    .top-nav a.active { background: var(--surface-2); color: var(--sky); border-color: rgba(56, 189, 248, 0.45); }
+    .top-nav .nav-badge { margin-left: auto; font-size: 12px; color: var(--subtle); }
+
+    header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+    h1 { margin: 0; font-size: 24px; }
+    .subtitle { font-size: 13px; color: var(--muted); margin-top: 2px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 16px; padding: 18px 20px; margin-bottom: 18px;
+    }
+    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+    .card-head h2 { margin: 0; font-size: 17px; }
+    .hint { font-size: 12.5px; color: var(--muted); }
+
+    select, button {
+      background: var(--surface-2); color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px;
+      padding: 8px 12px; font-size: 13.5px; cursor: pointer; font-weight: 600;
+    }
+    button:hover { border-color: var(--sky); }
+    button.primary { background: #0284c7; border-color: #38bdf8; }
+    button.primary:hover { background: #0369a1; }
+    button.small { padding: 5px 10px; font-size: 12.5px; }
+    button.danger { background: rgba(251, 113, 133, 0.14); border-color: rgba(251, 113, 133, 0.45); color: #fda4af; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .table-wrap { overflow-x: auto; border-radius: 10px; border: 1px solid var(--border); }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    thead th {
+      background: var(--surface-2); color: var(--muted);
+      text-align: left; padding: 10px 12px; font-weight: 600;
+      border-bottom: 1px solid var(--border); white-space: nowrap;
+    }
+    tbody td { padding: 10px 12px; border-bottom: 1px solid rgba(38, 53, 84, 0.55); vertical-align: middle; }
+    tbody tr:hover { background: rgba(56, 189, 248, 0.05); }
+    .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+    .tag {
+      display: inline-block; padding: 2px 8px; border-radius: 999px;
+      font-size: 12px; background: var(--surface-2); color: var(--text); white-space: nowrap;
+    }
+    .tag.sky { background: rgba(56, 189, 248, 0.16); color: #38bdf8; }
+    .tag.emerald { background: rgba(16, 185, 129, 0.16); color: #34d399; }
+    .tag.amber { background: rgba(251, 191, 36, 0.16); color: #fbbf24; }
+    .tag.muted { background: rgba(148, 163, 184, 0.14); color: var(--muted); }
+
+    .banner {
+      background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.35);
+      border-radius: 12px; padding: 12px 14px; font-size: 13.5px; margin-bottom: 14px;
+      white-space: pre-line;
+    }
+    .banner.err { background: rgba(251, 113, 133, 0.12); border-color: rgba(251, 113, 133, 0.4); }
+    .toast {
+      position: fixed; right: 20px; bottom: 20px;
+      background: var(--surface-2); border: 1px solid var(--sky); color: var(--text);
+      padding: 10px 16px; border-radius: 12px; font-size: 14px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45); display: none; z-index: 100;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav class="top-nav">
+      <a href="/">📊 財務總覽</a>
+      <a href="/statements" class="active">📑 帳單對帳 ＆ 漏記補登</a>
+      <a href="/settings">⚙️ 自動化設定</a>
+      <span class="nav-badge">🔒 Tailscale 內網專用</span>
+    </nav>
+
+    <header>
+      <div>
+        <h1>帳單對帳 ＆ 漏記補登中心</h1>
+        <div class="subtitle">一鍵從 Gmail 解密月結信用卡／銀行對帳單 PDF 並跑 /cc 對帳；所有疑似漏記也能在這裡直接確認補記</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <label class="hint" style="display:inline-flex;align-items:center;gap:5px;">
+          <input id="chkNotifyTg" type="checkbox" checked /> 對帳結果同步推送 @example_bot
+        </label>
+        <select id="daysSelect">
+          <option value="50" selected>近 50 天帳單</option>
+          <option value="90">近 90 天帳單</option>
+        </select>
+        <button id="btnRefresh" class="primary">🔄 重新掃描 Gmail 帳單</button>
+      </div>
+    </header>
+
+    <div id="runResultBanner" style="display:none;"></div>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>🧾 第一層：雲端發票 CSV 匯入 ＆ 明細池 <span id="invCount" class="tag sky">0</span></h2>
+          <div class="hint">上傳「雲端發票／發票存摺」匯出的 CSV（或直接傳 CSV 給 @example_bot）：自動濾掉 0 元列、折扣扣回原商品、辨識已入帳與 Uber Eats 已含外送費，跨分類自動拆帳（同批次）</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <input id="invFileInput" type="file" accept=".csv,text/csv" style="font-size:13px;" />
+          <button id="btnUploadInv" class="primary">⬆️ 匯入 CSV 並比對帳本</button>
+        </div>
+      </div>
+      <div id="invImportBanner" style="display:none;margin-bottom:10px;"></div>
+      <div class="table-wrap" style="max-height:280px;">
+        <table>
+          <thead>
+            <tr>
+              <th>日期</th>
+              <th>發票號碼</th>
+              <th>店家</th>
+              <th>整理後品項（折扣已歸位）</th>
+              <th class="num">總計</th>
+              <th>比對狀態 ＆ 操作</th>
+            </tr>
+          </thead>
+          <tbody id="invsTbody">
+            <tr><td colspan="6" class="hint">尚無匯入的發票，請上傳 CSV 檔案。</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>📩 待確認漏記清單 <span id="candCount" class="tag amber">0</span></h2>
+          <div class="hint">來自雲端發票、每日 Gmail 消費通知與月結帳單未匹配項目；可勾選批次入帳，或單筆按「✅ 入帳」（與 Telegram 同步）</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button id="btnBatchBook" class="small primary">✅ 批次入帳所選</button>
+          <button id="btnReloadCands" class="small">重新整理</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:32px;"><input id="chkAllCands" type="checkbox" title="全選" /></th>
+              <th>日期</th>
+              <th>來源</th>
+              <th>品項 ＆ 說明</th>
+              <th>付款方式</th>
+              <th>分類</th>
+              <th class="num">金額</th>
+              <th style="text-align:right">操作</th>
+            </tr>
+          </thead>
+          <tbody id="candsTbody">
+            <tr><td colspan="8" class="hint">載入中…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>💳 Gmail 銀行／信用卡月結帳單 PDF</h2>
+          <div class="hint">首次使用前，請先到 <a href="/settings" style="color:var(--sky)">⚙️ 自動化設定 → 帳單 PDF 密碼</a> 填寫並測試解密</div>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>銀行帳單</th>
+              <th>類型</th>
+              <th>期別</th>
+              <th>附件檔名</th>
+              <th>上次對帳狀態</th>
+              <th style="text-align:right">執行</th>
+            </tr>
+          </thead>
+          <tbody id="stmtsTbody">
+            <tr><td colspan="6" class="hint">正在從 Gmail 讀取近期對帳單…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    let ACCOUNTS = [];
+    const MODE_DATA = {};
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.display = 'block';
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = 'none'; }, 3500);
+    }
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    function parseModes(entriesJson) {
+      if (!entriesJson) return null;
+      try {
+        const parsed = JSON.parse(entriesJson);
+        if (parsed && parsed.modes) return parsed;
+      } catch (e) {}
+      return null;
+    }
+    function buildModeSelect(cid, entriesJson, prefix) {
+      const data = parseModes(entriesJson);
+      if (!data || !data.modes) return '';
+      MODE_DATA[cid] = data;
+      const m = data.modes;
+      const def = data.default_mode || 'per_item';
+      const opts = [
+        ['per_item', `📋 逐項拆帳 (${(m.per_item || []).length}筆)`],
+        ['by_category', `🗂️ 依分類整併 (${(m.by_category || []).length}筆)`],
+        ['merged', `📦 整張合記 (1筆)`],
+      ];
+      return `<select id="${prefix}-mode-${cid}" onchange="syncModeSelect(${cid}, this.value)" style="padding:4px 8px;font-size:12.5px;">` +
+        opts.map(([k, lbl]) => `<option value="${k}" ${k === def ? 'selected' : ''}>${lbl}</option>`).join('') +
+        `</select>`;
+    }
+    function renderModePreview(cid, modeKey) {
+      const data = MODE_DATA[cid];
+      if (!data || !data.modes) return '';
+      const rows = data.modes[modeKey] || data.modes.per_item || [];
+      return rows.map(r => `${r['品項']} ${Number(r['原幣金額']).toLocaleString()}（${r['分類']}）`).join(' ｜ ');
+    }
+    window.syncModeSelect = function(cid, val) {
+      const preview = renderModePreview(cid, val);
+      for (const p of ['inv', 'cand']) {
+        const sel = document.getElementById(`${p}-mode-${cid}`);
+        if (sel) sel.value = val;
+        const prev = document.getElementById(`${p}-preview-${cid}`);
+        if (prev && preview) prev.textContent = preview;
+      }
+    };
+    function getSelectedMode(cid, preferredPrefix) {
+      for (const p of [preferredPrefix, 'cand', 'inv']) {
+        const el = document.getElementById(`${p}-mode-${cid}`);
+        if (el && el.value) return el.value;
+      }
+      return '';
+    }
+    function buildPaySelect(cid, currentPay, prefix) {
+      const cur = (currentPay || 'N/A').trim();
+      const warnStyle = (!cur || cur === 'N/A') ? 'border-color:var(--amber);color:var(--amber);' : '';
+      const opts = ['N/A', ...ACCOUNTS.filter(a => a !== 'N/A')];
+      if (cur && !opts.includes(cur)) opts.push(cur);
+      return `<select id="${prefix}-pay-${cid}" onchange="syncPaySelect(${cid}, this.value)" style="padding:4px 8px;font-size:12.5px;${warnStyle}">` +
+        opts.map(v => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${v === 'N/A' ? '⚠️ 請選付款方式' : esc(v)}</option>`).join('') +
+        `</select>`;
+    }
+    window.syncPaySelect = function(cid, val) {
+      for (const p of ['inv', 'cand']) {
+        const el = document.getElementById(`${p}-pay-${cid}`);
+        if (el) {
+          el.value = val;
+          el.style.borderColor = (!val || val === 'N/A') ? 'var(--amber)' : '';
+          el.style.color = (!val || val === 'N/A') ? 'var(--amber)' : '';
+        }
+      }
+    };
+    function getSelectedPay(cid, preferredPrefix) {
+      for (const p of [preferredPrefix, 'cand', 'inv']) {
+        const el = document.getElementById(`${p}-pay-${cid}`);
+        if (el && el.value) return el.value;
+      }
+      return '';
+    }
+    async function loadAccountOptions() {
+      try {
+        const res = await fetch('/api/settings/options').then(r => r.json());
+        ACCOUNTS = res.accounts || [];
+      } catch (e) {
+        ACCOUNTS = ['現金', 'Line Pay', '台新狗卡', '富邦 Costco', '大戶信用卡', 'FlyGo 信用卡', '華南紅', '聯邦綠卡', '星展永續卡', '合庫'];
+      }
+    }
+
+    async function loadCandidates() {
+      const res = await fetch('/api/candidates').then(r => r.json());
+      const list = res.candidates || [];
+      document.getElementById('candCount').textContent = list.length;
+      const tb = document.getElementById('candsTbody');
+      if (!list.length) {
+        tb.innerHTML = '<tr><td colspan="8" class="hint">🎉 目前沒有待確認的漏記項目！</td></tr>';
+        return;
+      }
+      tb.innerHTML = list.map(c => {
+        const isSelf = c.rule_mode === 'self_transfer' && c.target_account;
+        const srcTag = isSelf
+          ? '<span class="tag sky">🔁 自轉雙分錄</span>'
+          : (c.source_kind === 'invoice_csv'
+            ? (c.rule_mode === 'multi_split' ? '<span class="tag emerald">🧾 發票自動拆帳</span>' : '<span class="tag emerald">🧾 雲端發票</span>')
+            : (c.source_kind === 'statement_pdf' ? '<span class="tag amber">📑 月結帳單</span>' : '<span class="tag muted">📩 即時信件</span>'));
+        const payHtml = isSelf
+          ? `${esc(c.payment_method)} → ${esc(c.target_account)}`
+          : buildPaySelect(c.id, c.payment_method, 'cand');
+        const modeHtml = buildModeSelect(c.id, c.entries_json, 'cand');
+        const initPreview = MODE_DATA[c.id] ? renderModePreview(c.id, MODE_DATA[c.id].default_mode || 'per_item') : (c.detail || '');
+        const dtLabel = c.time ? `${esc(c.date)} <span class="hint">${esc(c.time)}</span>` : esc(c.date);
+        const amt = c.currency && c.currency !== 'TWD'
+          ? `${esc(c.currency)} ${Number(c.original_amount).toLocaleString()} (≈NT$${Math.round(c.twd_estimate || 0).toLocaleString()})`
+          : `NT$${Math.round(c.original_amount || 0).toLocaleString()}`;
+        return `
+          <tr id="cand-row-${c.id}">
+            <td><input type="checkbox" class="cand-chk" value="${c.id}" /></td>
+            <td style="white-space:nowrap;">${dtLabel}</td>
+            <td>${srcTag}</td>
+            <td>
+              <strong>${esc(c.item)}</strong>
+              ${modeHtml ? `<div style="margin-top:4px;">${modeHtml}</div>` : ''}
+              ${initPreview ? `<div class="hint" id="cand-preview-${c.id}" style="margin-top:3px;">${esc(initPreview)}</div>` : ''}
+            </td>
+            <td>${payHtml}</td>
+            <td><span class="tag muted">${esc(c.category)}</span></td>
+            <td class="num"><strong>${amt}</strong></td>
+            <td style="text-align:right;white-space:nowrap;">
+              <button class="small primary" onclick="bookCand(${c.id}, this, 'cand')">✅ 入帳</button>
+              <button class="small danger" onclick="ignoreCand(${c.id}, this)">忽略</button>
+            </td>
+          </tr>`;
+      }).join('');
+      const chkAll = document.getElementById('chkAllCands');
+      if (chkAll) chkAll.checked = false;
+    }
+
+    window.bookCand = async function(cid, btn, prefix = 'cand') {
+      const pay = getSelectedPay(cid, prefix);
+      const bookMode = getSelectedMode(cid, prefix);
+      if (pay === 'N/A') {
+        if (!confirm('付款方式目前為 N/A（尚未選擇），確定直接入帳嗎？')) return;
+      }
+      btn.disabled = true;
+      btn.textContent = '寫入中…';
+      try {
+        const body = {};
+        if (pay) body.payment_method = pay;
+        if (bookMode) body.book_mode = bookMode;
+        const resp = await fetch('/api/candidates/' + cid + '/book', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const res = await resp.json();
+        showToast(res.message || (resp.ok ? '✅ 已入帳' : '❌ 失敗'));
+        if (resp.ok) await Promise.all([loadCandidates(), loadInvoices()]);
+        else { btn.disabled = false; btn.textContent = '✅ 入帳'; }
+      } catch (e) {
+        showToast('❌ ' + e.message);
+        btn.disabled = false; btn.textContent = '✅ 入帳';
+      }
+    };
+
+    window.ignoreCand = async function(cid, btn) {
+      btn.disabled = true;
+      const resp = await fetch('/api/candidates/' + cid + '/ignore', { method: 'POST' });
+      const res = await resp.json();
+      showToast(res.message || '已忽略');
+      await Promise.all([loadCandidates(), loadInvoices()]);
+    };
+
+    document.getElementById('chkAllCands').addEventListener('change', (ev) => {
+      document.querySelectorAll('.cand-chk').forEach(x => { x.checked = ev.target.checked; });
+    });
+
+    document.getElementById('btnBatchBook').addEventListener('click', async () => {
+      const ids = Array.from(document.querySelectorAll('.cand-chk:checked')).map(x => Number(x.value));
+      if (!ids.length) {
+        showToast('請先勾選要入帳的項目');
+        return;
+      }
+      const btn = document.getElementById('btnBatchBook');
+      btn.disabled = true;
+      let okCount = 0;
+      let failCount = 0;
+      for (const cid of ids) {
+        btn.textContent = `寫入中 (${okCount + failCount + 1}/${ids.length})…`;
+        const pay = getSelectedPay(cid, 'cand');
+        const bookMode = getSelectedMode(cid, 'cand');
+        const body = {};
+        if (pay) body.payment_method = pay;
+        if (bookMode) body.book_mode = bookMode;
+        try {
+          const resp = await fetch('/api/candidates/' + cid + '/book', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          if (resp.ok) okCount++;
+          else failCount++;
+        } catch (e) {
+          failCount++;
+        }
+      }
+      btn.disabled = false;
+      btn.textContent = '✅ 批次入帳所選';
+      showToast(`✅ 批次入帳完成：成功 ${okCount} 筆` + (failCount ? `，失敗 ${failCount} 筆` : ''));
+      await Promise.all([loadCandidates(), loadInvoices()]);
+    });
+
+    async function loadStatements() {
+      const days = document.getElementById('daysSelect').value;
+      const tb = document.getElementById('stmtsTbody');
+      tb.innerHTML = '<tr><td colspan="6" class="hint">正在查詢 Gmail 對帳單（約 3~5 秒）…</td></tr>';
+      try {
+        const res = await fetch('/api/statements/recent?days=' + encodeURIComponent(days)).then(r => r.json());
+        const list = res.statements || [];
+        if (!list.length) {
+          tb.innerHTML = '<tr><td colspan="6" class="hint">近 ' + esc(days) + ' 天內找不到啟用中的銀行／信用卡帳單 PDF。</td></tr>';
+          return;
+        }
+        tb.innerHTML = list.map(s => {
+          const kindTag = s.kind === 'credit_card'
+            ? '<span class="tag sky">信用卡 /cc</span>'
+            : '<span class="tag emerald">銀行綜合帳單</span>';
+          const hasNotion = Array.isArray(s.notion_existing) && s.notion_existing.length > 0;
+          const runHtml = s.run
+            ? `<span class="tag emerald">已跑</span> <span class="hint">總計 ${s.run.lines_total}｜匹配 ${s.run.matched}｜未匹配 ${s.run.unmatched}</span>`
+            : (hasNotion
+              ? `<span class="tag amber">📌 Notion 已有紀錄</span> <span class="hint">${esc(s.notion_existing[0].statement_id || s.notion_existing[0].title)}</span>`
+              : '<span class="tag muted">尚未執行</span>');
+          const btnText = s.kind === 'credit_card' ? '⚡ 解密並跑 /cc 對帳' : '🔍 解密並掃描補漏';
+          return `
+            <tr>
+              <td><strong>${esc(s.label)}</strong><div class="hint">${esc(s.email_date)}</div></td>
+              <td>${kindTag}</td>
+              <td><strong>${esc(s.period)}</strong></td>
+              <td>${esc(s.filename)}<div class="hint">${Math.round((s.size || 0) / 1024)} KB</div></td>
+              <td>${runHtml}</td>
+              <td style="text-align:right;white-space:nowrap;">
+                <button class="small ${hasNotion ? '' : 'primary'}" onclick="runStatement('${esc(s.source_id)}', '${esc(s.message_id)}', this, false)">${btnText}</button>
+              </td>
+            </tr>`;
+        }).join('');
+      } catch (e) {
+        tb.innerHTML = `<tr><td colspan="6" class="hint" style="color:var(--rose)">讀取失敗：${esc(e.message)}</td></tr>`;
+      }
+    }
+
+    window.runStatement = async function(sourceId, messageId, btn, force = false) {
+      btn.disabled = true;
+      const orig = btn.textContent;
+      btn.textContent = '解密與對帳中…';
+      const banner = document.getElementById('runResultBanner');
+      banner.style.display = 'block';
+      banner.className = 'banner';
+      banner.textContent = '⏳ 正在本機解密 PDF、解析明細並與 Notion 帳本對帳（約需 15~40 秒）…';
+      try {
+        const resp = await fetch('/api/statements/reconcile', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source_id: sourceId,
+            message_id: messageId,
+            notify_telegram: document.getElementById('chkNotifyTg').checked,
+            force: !!force,
+          }),
+        });
+        const res = await resp.json();
+        if (resp.ok && res.status === 'already_exists') {
+          banner.className = 'banner err';
+          banner.textContent = res.message || '⚠️ Notion 已有該期帳單紀錄，已略過重複匯入。';
+          btn.disabled = false;
+          btn.textContent = orig;
+          if (confirm((res.message || 'Notion 已有此期帳單紀錄') + '\n\n確定要「強制重新匯入」嗎？（建議先確認 Notion 不會重複）')) {
+            return window.runStatement(sourceId, messageId, btn, true);
+          }
+          return;
+        }
+        if (resp.ok && res.status === 'ok') {
+          banner.className = 'banner';
+          banner.textContent =
+            `✅ ${res.bank} ${res.period}（${res.filename}）處理完成！\n` +
+            `• 抽出明細：${res.lines_total} 筆｜已匹配：${res.matched} 筆｜需確認：${res.ambiguous} 筆｜未匹配：${res.unmatched} 筆\n` +
+            `• 新增待補記候選：${res.candidates_created} 筆`;
+          showToast('✅ 對帳完成');
+          await Promise.all([loadCandidates(), loadStatements()]);
+        } else {
+          banner.className = 'banner err';
+          banner.textContent = '❌ 處理失敗：' + (res.message || res.error || '未知錯誤');
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
+      } catch (e) {
+        banner.className = 'banner err';
+        banner.textContent = '❌ 錯誤：' + e.message;
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    };
+
+    async function loadInvoices() {
+      const res = await fetch('/api/invoices').then(r => r.json());
+      const list = res.invoices || [];
+      document.getElementById('invCount').textContent = list.length;
+      const tb = document.getElementById('invsTbody');
+      if (!list.length) {
+        tb.innerHTML = '<tr><td colspan="6" class="hint">尚無匯入的雲端發票，可於上方選擇 CSV 或直接傳檔給 @example_bot。</td></tr>';
+        return;
+      }
+      const statusTag = (inv) => {
+        const st = inv.match_status;
+        const note = inv.match_note || '';
+        if (st === 'matched_single' || st === 'matched_batch') return `<span class="tag emerald">✅ 已入帳</span><div class="hint">${esc(note)}</div>`;
+        if (st === 'booked' || inv.candidate_status === 'booked') return `<span class="tag emerald">✅ 已補記</span><div class="hint">${esc(note || '已寫入 Notion')}</div>`;
+        if (st === 'ignored' || inv.candidate_status === 'ignored') return `<span class="tag muted">🗑️ 已忽略</span>`;
+        if (st === 'included_in_order') return `<span class="tag sky">🛵 已含於外送單</span><div class="hint">${esc(note)}</div>`;
+        if (st === 'platform_fee_unlinked') return `<span class="tag amber">⚠️ 外送單疑漏記</span><div class="hint">${esc(note)}</div>`;
+        if (inv.candidate_id && inv.candidate_status === 'pending') {
+          const modeSel = buildModeSelect(inv.candidate_id, inv.candidate_entries_json, 'inv');
+          const initPreview = MODE_DATA[inv.candidate_id]
+            ? renderModePreview(inv.candidate_id, MODE_DATA[inv.candidate_id].default_mode || 'per_item')
+            : (inv.candidate_detail || '');
+          return `
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              ${buildPaySelect(inv.candidate_id, inv.candidate_payment, 'inv')}
+              ${modeSel}
+              <button class="small primary" onclick="bookCand(${inv.candidate_id}, this, 'inv')">✅ 一鍵入帳</button>
+              <button class="small danger" onclick="ignoreCand(${inv.candidate_id}, this)">忽略</button>
+            </div>
+            <div class="hint" id="inv-preview-${inv.candidate_id}" style="margin-top:3px;">${esc(initPreview)}</div>`;
+        }
+        return `<span class="tag amber">🔔 尚未入帳</span>`;
+      };
+      tb.innerHTML = list.map(inv => {
+        const itemsHtml = (inv.items || []).map(it =>
+          `<div>${esc(it.name)} <strong>${Number(it.net_amount).toLocaleString()}</strong>${it.note ? ` <span class="hint">(${esc(it.note)})</span>` : ''}</div>`
+        ).join('');
+        const dtLabel = inv.time ? `${esc(inv.date)} <span class="hint">${esc(inv.time)}</span>` : esc(inv.date);
+        const amt = inv.currency && inv.currency !== 'TWD'
+          ? `${esc(inv.currency)} ${Number(inv.total).toLocaleString()}`
+          : `NT$${Math.round(inv.total || 0).toLocaleString()}`;
+        return `
+          <tr>
+            <td style="white-space:nowrap;">${dtLabel}</td>
+            <td style="white-space:nowrap;"><code>${esc(inv.invoice_no)}</code></td>
+            <td><strong>${esc(inv.seller)}</strong></td>
+            <td>${itemsHtml || '<span class="hint">—</span>'}</td>
+            <td class="num"><strong>${amt}</strong></td>
+            <td>${statusTag(inv)}</td>
+          </tr>`;
+      }).join('');
+    }
+
+    document.getElementById('btnUploadInv').addEventListener('click', async () => {
+      const inp = document.getElementById('invFileInput');
+      if (!inp.files || !inp.files.length) {
+        showToast('請先選擇雲端發票 CSV 檔案');
+        return;
+      }
+      const btn = document.getElementById('btnUploadInv');
+      const banner = document.getElementById('invImportBanner');
+      btn.disabled = true;
+      btn.textContent = '匯入與比對中…';
+      banner.style.display = 'block';
+      banner.className = 'banner';
+      banner.textContent = '⏳ 正在解析發票 CSV、比對帳本並自動分類拆帳…';
+      try {
+        const fd = new FormData();
+        fd.append('file', inp.files[0]);
+        const resp = await fetch('/api/invoices/import', { method: 'POST', body: fd });
+        const res = await resp.json();
+        if (resp.ok && res.status === 'ok') {
+          let txt = `✅ 匯入完成！共 ${res.total_invoices} 張發票｜已入帳 ${res.matched_count} 張｜已含於外送訂單 ${res.included_platform_count} 張｜未入帳 ${res.unlogged_count} 張（新增待補記 ${res.candidates_created} 筆）`;
+          if (res.platform_alerts_count > 0) {
+            txt += `\n⚠️ 另有 ${res.platform_alerts_count} 張外送平台費發票當天無對應訂單，請確認整筆外送是否漏記`;
+          }
+          banner.className = 'banner';
+          banner.textContent = txt;
+          inp.value = '';
+          await Promise.all([loadInvoices(), loadCandidates()]);
+        } else {
+          banner.className = 'banner err';
+          banner.textContent = '❌ 匯入失敗：' + (res.message || '未知錯誤');
+        }
+      } catch (e) {
+        banner.className = 'banner err';
+        banner.textContent = '❌ 錯誤：' + e.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '⬆️ 匯入 CSV 並比對帳本';
+      }
+    });
+
+    document.getElementById('btnReloadCands').addEventListener('click', loadCandidates);
+    document.getElementById('btnRefresh').addEventListener('click', loadStatements);
+    document.getElementById('daysSelect').addEventListener('change', loadStatements);
+
+    (async function init() {
+      await loadAccountOptions();
+      await Promise.all([loadInvoices(), loadCandidates(), loadStatements()]);
+    })();
+  </script>
+</body>
+</html>

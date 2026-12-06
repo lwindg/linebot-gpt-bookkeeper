@@ -822,6 +822,8 @@ def _normalize_bank_name(value: str) -> str:
         return "永豐"
     if raw in ("聯邦", "聯邦銀行", "Union", "UNION", "union"):
         return "聯邦"
+    if raw in ("星展", "星展銀行", "DBS", "dbs", "Dbs"):
+        return "星展"
     return raw
 
 
@@ -1309,7 +1311,7 @@ def cmd_cc_lock(args: argparse.Namespace) -> int:
                 "error": {
                     "message": "unsupported bank",
                     "reason": "unsupported_bank",
-                    "supported_banks": ["台新", "華南", "富邦", "永豐", "聯邦"],
+                    "supported_banks": ["台新", "華南", "富邦", "永豐", "聯邦", "星展"],
                 },
             }
         )

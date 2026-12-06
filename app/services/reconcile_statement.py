@@ -212,7 +212,7 @@ def _ensure_statement_page(*, statement_id: str, period: str, bank: str = "台�
 
     # Create
     props = {
-        "Name": {"title": [{"text": {"content": f"台新 {period}"}}]},
+        "Name": {"title": [{"text": {"content": f"{bank} {period}"}}]},
         "帳單ID": {"rich_text": [{"text": {"content": statement_id}}]},
         "銀行": {"select": {"name": bank}},
     }

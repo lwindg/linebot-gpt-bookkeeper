@@ -25,6 +25,8 @@ import requests
 
 from app.assistant_cli import _lock_snapshot
 from app.services.fast_bookkeeper import FastBookkeeper
+from app.services.gmail_scanner import GmailExpenseScanner, format_candidate_message
+from app.services.invoice_importer import InvoiceImporter, decode_csv_bytes
 from app.services.kv_store import KVStore
 from app.services.local_ledger import LocalLedger
 from app.services.lock_service import LockService
@@ -142,6 +144,7 @@ class TelegramBookkeeperBot:
             "• 快捷指令：\n"
             "  /projects — 一鍵切換登山／旅遊專案\n"
             "  /advances — 查看未結清代墊 ＆ 一鍵結清\n"
+            "  /scan [天數] — 掃描 Gmail 檢查漏記帳目\n"
             "  /status — 查看目前鎖定狀態\n"
             "  /unlock — 解除所有鎖定\n"
             "  /undo — 撤銷上一筆記帳\n"
@@ -224,6 +227,39 @@ class TelegramBookkeeperBot:
         out_path = render_report_png(summary, trend, _REPO_ROOT / "reports" / out_name)
         caption = format_telegram_summary(summary)
         self.send_photo(chat_id, out_path, caption)
+
+    def _send_gmail_scan(self, chat_id: int | str, *, days: int = 3) -> None:
+        self.send_chat_action(chat_id, "typing")
+        try:
+            scanner = GmailExpenseScanner()
+            res = scanner.scan(days=days)
+        except Exception as exc:
+            logger.exception("Gmail scan failed")
+            self.send_message(chat_id, f"❌ Gmail 掃描失敗：{exc}")
+            return
+
+        pending = res.get("pending_candidates") or []
+        new_cnt = len(res.get("new_candidates") or [])
+        summary = (
+            f"🔍 Gmail 近 {days} 天掃描完成\n"
+            f"• 檢查新信：{res.get('checked', 0)} 封（已有紀錄 {res.get('matched_existing', 0)}、濾噪 {res.get('skipped_noise', 0)}）\n"
+            f"• 新發現疑似漏記：{new_cnt} 筆（待確認合計 {len(pending)} 筆）"
+        )
+        self.send_message(chat_id, summary)
+
+        for cand in pending[:10]:
+            cid = cand.get("id")
+            if not cid:
+                continue
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ 一鍵入帳", "callback_data": f"gmb:{cid}"},
+                        {"text": "❌ 忽略", "callback_data": f"gmi:{cid}"},
+                    ]
+                ]
+            }
+            self.send_message(chat_id, format_candidate_message(cand), reply_markup=markup)
 
     def _send_advances_menu(self, chat_id: int | str) -> None:
         self.send_chat_action(chat_id, "typing")
@@ -340,6 +376,25 @@ class TelegramBookkeeperBot:
             )
             if chat_id:
                 self._send_settle_response(chat_id, res)
+        elif data.startswith("gmb:") or data.startswith("gmi:"):
+            kind, raw_id = data.split(":", 1)
+            try:
+                cid = int(raw_id)
+            except ValueError:
+                self.answer_callback(cb_id, "無效項目")
+                return
+            scanner = GmailExpenseScanner()
+            if kind == "gmb":
+                self.answer_callback(cb_id, "入帳中…")
+                res = scanner.book_candidate(cid, user_id=user_id)
+                if chat_id:
+                    markup = {"inline_keyboard": [[{"text": "↩️ 撤銷這筆", "callback_data": "undo_last"}]]} if res.get("status") == "ok" else None
+                    self.send_message(chat_id, str(res.get("message") or ""), reply_markup=markup)
+            else:
+                res = scanner.ignore_candidate(cid)
+                self.answer_callback(cb_id, "已忽略")
+                if chat_id:
+                    self.send_message(chat_id, str(res.get("message") or ""))
         elif data == "cancel":
             self.answer_callback(cb_id, "已取消")
             if chat_id:
@@ -394,6 +449,43 @@ class TelegramBookkeeperBot:
                 self.send_message(chat_id, f"❌ 圖片辨識失敗：{exc}")
             return
 
+        # 2.5) Cloud Invoice CSV document
+        doc = msg.get("document")
+        if isinstance(doc, dict) and doc.get("file_id"):
+            fname = str(doc.get("file_name") or "").strip()
+            mime = str(doc.get("mime_type") or "").lower()
+            if fname.lower().endswith(".csv") or "csv" in mime:
+                self.send_chat_action(chat_id, "typing")
+                try:
+                    raw_bytes, _fpath = self.download_file(str(doc["file_id"]))
+                    raw_text = decode_csv_bytes(raw_bytes)
+                    res = InvoiceImporter().import_csv(raw_text, dry_run=False)
+                    lines = [
+                        f"🧾 雲端發票匯入完成（{fname or 'CSV'}）",
+                        f"• 共 {res['total_invoices']} 張｜✅ 已入帳 {res['matched_count']} 張｜🛵 已含於外送單 {res['included_platform_count']} 張",
+                        f"• 🔔 疑似漏記：{res['unlogged_count']} 張（新增 {res['candidates_created']} 筆待確認）",
+                    ]
+                    for pa in res.get("platform_alerts") or []:
+                        lines.append(f"⚠️ {pa['date']} {pa['seller']} NT${round(pa['total']):,}：{pa.get('match_note')}")
+                    self.send_message(chat_id, "\n".join(lines))
+                    for cand in (res.get("created_candidates") or [])[:10]:
+                        cid = cand.get("id")
+                        if not cid:
+                            continue
+                        markup = {
+                            "inline_keyboard": [
+                                [
+                                    {"text": "✅ 一鍵入帳", "callback_data": f"gmb:{cid}"},
+                                    {"text": "❌ 忽略", "callback_data": f"gmi:{cid}"},
+                                ]
+                            ]
+                        }
+                        self.send_message(chat_id, format_candidate_message(cand), reply_markup=markup)
+                except Exception as exc:
+                    logger.exception("CSV invoice import failed")
+                    self.send_message(chat_id, f"❌ 發票 CSV 匯入失敗：{exc}")
+                return
+
         # 3) Text / commands
         text = str(msg.get("text") or "").strip()
         if not text:
@@ -408,6 +500,16 @@ class TelegramBookkeeperBot:
             return
         if lower == "/advances":
             self._send_advances_menu(chat_id)
+            return
+        if lower.startswith("/scan"):
+            parts = text.split()
+            days = 3
+            if len(parts) > 1:
+                try:
+                    days = max(1, min(30, int(parts[1])))
+                except ValueError:
+                    days = 3
+            self._send_gmail_scan(chat_id, days=days)
             return
         if lower == "/status":
             snap = _lock_snapshot(LockService(user_id))

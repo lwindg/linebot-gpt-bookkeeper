@@ -1,0 +1,722 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>自動化設定 · Bookkeeper</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #131c31;
+      --surface-2: #1b2742;
+      --border: #263554;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --subtle: #64748b;
+      --sky: #38bdf8;
+      --emerald: #10b981;
+      --amber: #fbbf24;
+      --violet: #a78bfa;
+      --rose: #fb7185;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1280px; margin: 0 auto; padding: 20px 20px 64px; }
+    .top-nav {
+      display: flex; align-items: center; gap: 8px;
+      margin-bottom: 16px; padding-bottom: 12px;
+      border-bottom: 1px solid var(--border); flex-wrap: wrap;
+    }
+    .top-nav a {
+      text-decoration: none; color: var(--muted);
+      padding: 7px 14px; border-radius: 10px;
+      font-size: 14px; font-weight: 600;
+      border: 1px solid transparent; transition: all 0.15s;
+    }
+    .top-nav a:hover { background: var(--surface); color: var(--text); border-color: var(--border); }
+    .top-nav a.active { background: var(--surface-2); color: var(--sky); border-color: rgba(56, 189, 248, 0.45); }
+    .top-nav .nav-badge { margin-left: auto; font-size: 12px; color: var(--subtle); }
+
+    header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+    h1 { margin: 0; font-size: 24px; }
+    .subtitle { font-size: 13px; color: var(--muted); margin-top: 2px; }
+
+    .tabs { display: flex; gap: 8px; margin-bottom: 18px; flex-wrap: wrap; }
+    .tab-btn {
+      background: var(--surface); color: var(--muted);
+      border: 1px solid var(--border); border-radius: 10px;
+      padding: 9px 16px; font-size: 14px; font-weight: 600; cursor: pointer;
+    }
+    .tab-btn.active { background: var(--surface-2); color: var(--sky); border-color: var(--sky); }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 16px; padding: 18px 20px; margin-bottom: 16px;
+    }
+    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+    .card-head h2 { margin: 0; font-size: 17px; }
+    .hint { font-size: 12.5px; color: var(--muted); }
+
+    select, input[type="text"], input[type="number"], input[type="password"], button {
+      background: var(--bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px;
+      padding: 8px 12px; font-size: 14px; outline: none;
+    }
+    select:focus, input:focus { border-color: var(--sky); }
+    button { background: var(--surface-2); cursor: pointer; font-weight: 600; transition: all 0.15s; }
+    button:hover { border-color: var(--sky); }
+    button.primary { background: #0284c7; border-color: #38bdf8; }
+    button.primary:hover { background: #0369a1; }
+    button.danger { background: rgba(251, 113, 133, 0.14); border-color: rgba(251, 113, 133, 0.45); color: #fda4af; }
+    button.danger:hover { background: rgba(251, 113, 133, 0.25); }
+    button.small { padding: 5px 10px; font-size: 12.5px; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .form-grid {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field.span-2 { grid-column: span 2; }
+    .field.span-3 { grid-column: span 3; }
+    .field label { font-size: 12.5px; color: var(--muted); font-weight: 600; }
+    .checks { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; padding-top: 6px; }
+    .checks label { display: inline-flex; align-items: center; gap: 6px; font-size: 13.5px; color: var(--text); cursor: pointer; }
+
+    .table-wrap { overflow-x: auto; border-radius: 10px; border: 1px solid var(--border); }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    thead th {
+      background: var(--surface-2); color: var(--muted);
+      text-align: left; padding: 10px 12px; font-weight: 600;
+      border-bottom: 1px solid var(--border); white-space: nowrap;
+    }
+    tbody td { padding: 10px 12px; border-bottom: 1px solid rgba(38, 53, 84, 0.55); vertical-align: middle; }
+    tbody tr:hover { background: rgba(56, 189, 248, 0.05); }
+
+    .tag {
+      display: inline-block; padding: 2px 8px; border-radius: 999px;
+      font-size: 12px; background: var(--surface-2); color: var(--text); white-space: nowrap;
+    }
+    .tag.sky { background: rgba(56, 189, 248, 0.16); color: #38bdf8; }
+    .tag.emerald { background: rgba(16, 185, 129, 0.16); color: #34d399; }
+    .tag.amber { background: rgba(251, 191, 36, 0.16); color: #fbbf24; }
+    .tag.muted { background: rgba(148, 163, 184, 0.14); color: var(--muted); }
+    .tag.rose { background: rgba(251, 113, 133, 0.18); color: #fda4af; }
+
+    .banner {
+      background: rgba(56, 189, 248, 0.09); border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 12px; padding: 12px 14px; font-size: 13px; color: #e0f2fe; margin-bottom: 14px;
+    }
+    .banner.warn {
+      background: rgba(251, 191, 36, 0.09); border-color: rgba(251, 191, 36, 0.35); color: #fef3c7;
+    }
+    .chip-grid { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      background: var(--bg); border: 1px solid var(--border);
+      padding: 6px 10px; border-radius: 10px; font-size: 13px; cursor: pointer;
+    }
+    .chip input { margin: 0; }
+    .test-res { font-size: 12.5px; margin-top: 4px; }
+    .ok-text { color: var(--emerald); }
+    .err-text { color: var(--rose); }
+    .toast {
+      position: fixed; right: 20px; bottom: 20px;
+      background: var(--surface-2); border: 1px solid var(--sky); color: var(--text);
+      padding: 10px 16px; border-radius: 12px; font-size: 14px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45); display: none; z-index: 100;
+    }
+    @media (max-width: 860px) {
+      .form-grid { grid-template-columns: 1fr; }
+      .field.span-2, .field.span-3 { grid-column: span 1; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav class="top-nav">
+      <a href="/">📊 財務總覽</a>
+      <a href="/statements">📑 帳單對帳 ＆ 漏記補登</a>
+      <a href="/settings" class="active">⚙️ 自動化設定</a>
+      <span class="nav-badge">🔒 Tailscale 內網專用</span>
+    </nav>
+
+    <header>
+      <div>
+        <h1>自動化與帳單設定</h1>
+        <div class="subtitle">管理定期轉帳／定期支出規則、本機銀行帳單 PDF 解密密碼與報表視角範圍</div>
+      </div>
+    </header>
+
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="rules">🔁 定期轉帳 ＆ 扣款規則</button>
+      <button class="tab-btn" data-tab="passwords">🔐 帳單 PDF 密碼（純本機）</button>
+      <button class="tab-btn" data-tab="scopes">🗂️ 報表範圍設定</button>
+    </div>
+
+    <!-- TAB 1: Recurring Rules -->
+    <section id="tab-rules" class="tab-panel active">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>已設定的定期規則</h2>
+            <div class="hint">掃到 Gmail 銀行轉帳或扣款通知時會自動套用對應規則；超過預定日未偵測到時會由 @example_bot 提醒</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="btnCheckMissing">🔍 檢查本月是否漏轉</button>
+            <button id="btnNewRule" class="primary">＋ 新增規則</button>
+          </div>
+        </div>
+        <div id="missingResultBox" style="display:none;margin-bottom:12px;"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>規則名稱</th>
+                <th>模式</th>
+                <th>帳戶流向</th>
+                <th>關鍵字</th>
+                <th>預定日 ＆ 金額</th>
+                <th>狀態</th>
+                <th style="text-align:right">操作</th>
+              </tr>
+            </thead>
+            <tbody id="rulesTbody">
+              <tr><td colspan="7" class="hint">載入中…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" id="ruleFormCard">
+        <div class="card-head">
+          <h2 id="ruleFormTitle">新增定期規則</h2>
+          <button id="btnResetForm" class="small">清除表單</button>
+        </div>
+        <form id="ruleForm">
+          <input type="hidden" id="fRuleId" value="" />
+          <div class="form-grid">
+            <div class="field">
+              <label>規則名稱 *</label>
+              <input id="fName" type="text" placeholder="例：合庫定期預約 → 台新 Richart、公益月捐" required />
+            </div>
+            <div class="field">
+              <label>規則模式 *</label>
+              <select id="fMode">
+                <option value="self_transfer">🔁 自轉雙分錄（轉到自己帳戶：記轉帳 + 收入）</option>
+                <option value="external_expense">💸 外部定期支出（公益／房租／會費：記單筆支出）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>扣款／轉出帳戶 *</label>
+              <select id="fSourceAccount"></select>
+            </div>
+
+            <div class="field" id="wrapTargetAccount">
+              <label>轉入帳戶（自己的帳戶）*</label>
+              <select id="fTargetAccount"></select>
+            </div>
+            <div class="field" id="wrapCategory" style="display:none;">
+              <label>支出分類 *</label>
+              <select id="fCategory"></select>
+            </div>
+            <div class="field" id="wrapNecessity" style="display:none;">
+              <label>必要性</label>
+              <select id="fNecessity"></select>
+            </div>
+
+            <div class="field">
+              <label>辨識關鍵字（逗號分隔）*</label>
+              <input id="fKeywords" type="text" placeholder="例：812, 1234 或 紅十字會" required />
+            </div>
+            <div class="field">
+              <label>每月預定扣款日（1-31）</label>
+              <input id="fExpectedDay" type="number" min="1" max="31" placeholder="例：5" />
+            </div>
+            <div class="field">
+              <label>預期金額（台幣，可留空）</label>
+              <input id="fExpectedAmount" type="number" min="1" step="1" placeholder="例：10000" />
+            </div>
+            <div class="field">
+              <label>寬限天數（超過幾天未出現就提醒）</label>
+              <input id="fGraceDays" type="number" min="0" max="15" value="2" />
+            </div>
+            <div class="field">
+              <label>專案</label>
+              <input id="fProject" type="text" value="日常" list="projectDatalist" />
+              <datalist id="projectDatalist"></datalist>
+            </div>
+            <div class="field span-2">
+              <label>備註</label>
+              <input id="fNote" type="text" placeholder="例：每月 5 號年度預約轉帳，注意到期重設" />
+            </div>
+            <div class="field span-3">
+              <div class="checks">
+                <label><input id="fEnabled" type="checkbox" checked /> 啟用此規則</label>
+                <label><input id="fRemind" type="checkbox" checked /> 若超過預定日未偵測到，由 Telegram 提醒（防年度預約到期）</label>
+              </div>
+            </div>
+          </div>
+          <div style="margin-top:14px;display:flex;gap:8px;">
+            <button type="submit" class="primary">💾 儲存規則</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- TAB 2: PDF Passwords -->
+    <section id="tab-passwords" class="tab-panel">
+      <div class="banner">
+        🔒 <strong>純本機安全儲存</strong>：密碼只寫入 Mac mini 本機 <code id="pwStorePath">~/.openclaw/credentials/bank-pdf.passwords.json</code>（權限 <code>600</code>），不進 Git、<strong>絕不傳給任何外部 AI 或網路</strong>。頁面重新整理後不會回傳明文密碼，只顯示遮罩狀態。
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>預設帳單解密密碼</h2>
+            <div class="hint">大多數台灣銀行電子帳單密碼為身分證字號（系統解密時會自動嘗試英文大／小寫）；若未個別覆寫，所有銀行都會使用此預設密碼。</div>
+          </div>
+          <span id="defaultPwBadge" class="tag muted">尚未設定</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <input id="inputDefaultPw" type="password" autocomplete="new-password" placeholder="輸入預設密碼（例：身分證字號）" style="min-width:260px;" />
+          <button id="btnSaveDefaultPw" class="primary">儲存預設密碼</button>
+          <button id="btnClearDefaultPw" class="danger small">清除預設</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>各銀行帳單來源 ＆ 個別密碼覆寫</h2>
+            <div class="hint">某間銀行若用出生年月日或自訂密碼，在此填入個別密碼即可覆寫預設值；按「🧪 測試解密」可立即抓最近一封 Gmail 帳單在本機驗證。</div>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>銀行帳單來源</th>
+                <th>類型</th>
+                <th>啟用</th>
+                <th>個別密碼狀態</th>
+                <th>覆寫密碼（留空沿用預設）</th>
+                <th style="text-align:right">測試解密</th>
+              </tr>
+            </thead>
+            <tbody id="pwSourcesTbody">
+              <tr><td colspan="6" class="hint">載入中…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Reporting Scopes -->
+    <section id="tab-scopes" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>個人財務預設排除設定（<code>reporting.yaml</code>）</h2>
+            <div class="hint">勾選的帳戶與專案會自動從「個人財務」總覽與週／月報排除（例如社團公帳、代管帳戶），儲存後立即生效。</div>
+          </div>
+          <button id="btnSavePersonalScope" class="primary">💾 儲存個人視角設定</button>
+        </div>
+        <div style="margin-bottom:16px;">
+          <div style="font-size:13.5px;font-weight:600;margin-bottom:6px;">排除帳戶（不計入個人支出與收入）</div>
+          <div id="scopeAccountsGrid" class="chip-grid"></div>
+        </div>
+        <div>
+          <div style="font-size:13.5px;font-weight:600;margin-bottom:6px;">排除專案</div>
+          <div id="scopeProjectsGrid" class="chip-grid"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    let OPTIONS = { accounts: [], categories: [], necessities: [], projects: [] };
+    let RULES = [];
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.display = 'block';
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = 'none'; }, 3500);
+    }
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    // Tabs
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+        btn.classList.add('active');
+        document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+      });
+    });
+
+    function toggleModeFields() {
+      const mode = document.getElementById('fMode').value;
+      const isSelf = mode === 'self_transfer';
+      document.getElementById('wrapTargetAccount').style.display = isSelf ? '' : 'none';
+      document.getElementById('wrapCategory').style.display = isSelf ? 'none' : '';
+      document.getElementById('wrapNecessity').style.display = isSelf ? 'none' : '';
+    }
+    document.getElementById('fMode').addEventListener('change', toggleModeFields);
+
+    async function loadOptions() {
+      const res = await fetch('/api/settings/options').then(r => r.json());
+      OPTIONS = res;
+      const fillSel = (id, list, placeholder) => {
+        const el = document.getElementById(id);
+        el.innerHTML = (placeholder ? `<option value="">${placeholder}</option>` : '') +
+          list.map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join('');
+      };
+      fillSel('fSourceAccount', res.accounts, '選擇帳戶');
+      fillSel('fTargetAccount', res.accounts, '選擇轉入帳戶');
+      fillSel('fCategory', res.categories);
+      fillSel('fNecessity', res.necessities.filter(x => x !== 'N/A'));
+      const dl = document.getElementById('projectDatalist');
+      dl.innerHTML = (res.projects || []).map(p => `<option value="${esc(p)}"></option>`).join('');
+    }
+
+    async function loadRules() {
+      const res = await fetch('/api/settings/rules').then(r => r.json());
+      RULES = res.rules || [];
+      renderRules();
+    }
+
+    function renderRules() {
+      const tb = document.getElementById('rulesTbody');
+      if (!RULES.length) {
+        tb.innerHTML = '<tr><td colspan="7" class="hint">尚無定期規則，請在下方新增。</td></tr>';
+        return;
+      }
+      tb.innerHTML = RULES.map(r => {
+        const isSelf = r.mode === 'self_transfer';
+        const modeTag = isSelf
+          ? '<span class="tag sky">🔁 自轉雙分錄</span>'
+          : '<span class="tag amber">💸 外部定期支出</span>';
+        const route = isSelf
+          ? `${esc(r.source_account)} → <strong>${esc(r.target_account)}</strong>`
+          : `${esc(r.source_account)} · ${esc(r.category)}`;
+        const kws = (r.match_keywords || []).map(k => `<span class="tag muted">${esc(k)}</span>`).join(' ');
+        const sched = [
+          r.expected_day ? `每月 ${r.expected_day} 號` : '不限日期',
+          r.expected_amount ? `NT$${Number(r.expected_amount).toLocaleString()}` : ''
+        ].filter(Boolean).join(' · ');
+        const statusTag = r.enabled
+          ? (r.remind_if_missing ? '<span class="tag emerald">啟用＋漏轉提醒</span>' : '<span class="tag emerald">啟用</span>')
+          : '<span class="tag muted">已停用</span>';
+        return `
+          <tr>
+            <td><strong>${esc(r.name)}</strong>${r.note ? `<div class="hint">${esc(r.note)}</div>` : ''}</td>
+            <td>${modeTag}</td>
+            <td>${route}</td>
+            <td>${kws}</td>
+            <td>${esc(sched)}</td>
+            <td>${statusTag}</td>
+            <td style="text-align:right;white-space:nowrap;">
+              <button class="small" onclick="editRule('${esc(r.id)}')">編輯</button>
+              <button class="small danger" onclick="deleteRule('${esc(r.id)}')">刪除</button>
+            </td>
+          </tr>`;
+      }).join('');
+    }
+
+    function resetRuleForm() {
+      document.getElementById('fRuleId').value = '';
+      document.getElementById('ruleFormTitle').textContent = '新增定期規則';
+      document.getElementById('ruleForm').reset();
+      document.getElementById('fGraceDays').value = 2;
+      document.getElementById('fProject').value = '日常';
+      document.getElementById('fEnabled').checked = true;
+      document.getElementById('fRemind').checked = true;
+      toggleModeFields();
+    }
+
+    window.editRule = function(id) {
+      const r = RULES.find(x => x.id === id);
+      if (!r) return;
+      document.getElementById('fRuleId').value = r.id;
+      document.getElementById('ruleFormTitle').textContent = '編輯規則：' + r.name;
+      document.getElementById('fName').value = r.name || '';
+      document.getElementById('fMode').value = r.mode || 'self_transfer';
+      toggleModeFields();
+      document.getElementById('fSourceAccount').value = r.source_account || '';
+      document.getElementById('fTargetAccount').value = r.target_account || '';
+      if (r.category) document.getElementById('fCategory').value = r.category;
+      if (r.necessity && r.necessity !== 'N/A') document.getElementById('fNecessity').value = r.necessity;
+      document.getElementById('fKeywords').value = (r.match_keywords || []).join(', ');
+      document.getElementById('fExpectedDay').value = r.expected_day ?? '';
+      document.getElementById('fExpectedAmount').value = r.expected_amount ?? '';
+      document.getElementById('fGraceDays').value = r.grace_days ?? 2;
+      document.getElementById('fProject').value = r.project || '日常';
+      document.getElementById('fNote').value = r.note || '';
+      document.getElementById('fEnabled').checked = !!r.enabled;
+      document.getElementById('fRemind').checked = !!r.remind_if_missing;
+      document.getElementById('ruleFormCard').scrollIntoView({ behavior: 'smooth' });
+    };
+
+    window.deleteRule = async function(id) {
+      const r = RULES.find(x => x.id === id);
+      if (!confirm(`確定刪除規則「${r ? r.name : id}」？`)) return;
+      const res = await fetch('/api/settings/rules/' + encodeURIComponent(id), { method: 'DELETE' }).then(r => r.json());
+      if (res.status === 'ok') {
+        RULES = res.rules || [];
+        renderRules();
+        showToast('🗑️ 已刪除規則');
+      } else {
+        showToast('❌ ' + (res.error || '刪除失敗'));
+      }
+    };
+
+    document.getElementById('btnNewRule').addEventListener('click', () => {
+      resetRuleForm();
+      document.getElementById('ruleFormCard').scrollIntoView({ behavior: 'smooth' });
+    });
+    document.getElementById('btnResetForm').addEventListener('click', resetRuleForm);
+
+    document.getElementById('ruleForm').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const id = document.getElementById('fRuleId').value.trim();
+      const payload = {
+        name: document.getElementById('fName').value.trim(),
+        mode: document.getElementById('fMode').value,
+        source_account: document.getElementById('fSourceAccount').value,
+        target_account: document.getElementById('fTargetAccount').value,
+        category: document.getElementById('fCategory').value,
+        necessity: document.getElementById('fNecessity').value,
+        match_keywords: document.getElementById('fKeywords').value,
+        expected_day: document.getElementById('fExpectedDay').value || null,
+        expected_amount: document.getElementById('fExpectedAmount').value || null,
+        grace_days: Number(document.getElementById('fGraceDays').value || 2),
+        project: document.getElementById('fProject').value.trim() || '日常',
+        note: document.getElementById('fNote').value.trim(),
+        enabled: document.getElementById('fEnabled').checked,
+        remind_if_missing: document.getElementById('fRemind').checked,
+      };
+      const url = id ? ('/api/settings/rules/' + encodeURIComponent(id)) : '/api/settings/rules';
+      const method = id ? 'PUT' : 'POST';
+      const resp = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const res = await resp.json();
+      if (resp.ok && res.status === 'ok') {
+        RULES = res.rules || [];
+        renderRules();
+        resetRuleForm();
+        showToast('✅ 規則已儲存');
+      } else {
+        showToast('❌ ' + (res.error || '儲存失敗'));
+      }
+    });
+
+    document.getElementById('btnCheckMissing').addEventListener('click', async () => {
+      const box = document.getElementById('missingResultBox');
+      box.style.display = 'block';
+      box.className = 'banner';
+      box.textContent = '檢查中…';
+      const res = await fetch('/api/settings/rules/check-missing', { method: 'POST' }).then(r => r.json());
+      const missing = res.missing || [];
+      if (!missing.length) {
+        box.className = 'banner';
+        box.textContent = '✅ 本月目前沒有逾期未偵測到的定期轉帳／扣款。';
+      } else {
+        box.className = 'banner warn';
+        box.innerHTML = '<strong>⏰ 偵測到以下規則本月尚未入帳／收到 Gmail 通知：</strong><ul style="margin:6px 0 0 18px;padding:0;">' +
+          missing.map(m => `<li>${esc(m.name)}（預定每月 ${m.expected_day} 號${m.expected_amount ? '，NT$' + Number(m.expected_amount).toLocaleString() : ''}）</li>`).join('') +
+          '</ul>';
+      }
+    });
+
+    // TAB 2: PDF Passwords
+    async function loadPasswords() {
+      const res = await fetch('/api/settings/pdf-passwords').then(r => r.json());
+      const pw = res.passwords || {};
+      document.getElementById('pwStorePath').textContent = pw.store_path || '';
+      const badge = document.getElementById('defaultPwBadge');
+      if (pw.has_default) {
+        badge.className = 'tag emerald';
+        badge.textContent = '已設定：' + pw.default_masked;
+      } else {
+        badge.className = 'tag muted';
+        badge.textContent = '尚未設定';
+      }
+
+      const kindLabel = k => k === 'credit_card' ? '<span class="tag sky">信用卡</span>'
+        : (k === 'bank_statement' ? '<span class="tag emerald">綜合對帳單</span>'
+        : '<span class="tag muted">證券（待辦）</span>');
+
+      const tb = document.getElementById('pwSourcesTbody');
+      tb.innerHTML = (pw.sources || []).map(s => `
+        <tr>
+          <td><strong>${esc(s.label)}</strong><div class="hint">${esc(s.id)}</div></td>
+          <td>${kindLabel(s.kind)}</td>
+          <td>
+            <label style="cursor:pointer;">
+              <input type="checkbox" ${s.enabled ? 'checked' : ''} onchange="toggleSource('${esc(s.id)}', this.checked)" />
+            </label>
+          </td>
+          <td>${s.has_override ? `<span class="tag amber">覆寫：${esc(s.masked)}</span>` : '<span class="tag muted">沿用預設</span>'}</td>
+          <td>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <input id="pw-${esc(s.id)}" type="password" autocomplete="new-password" placeholder="輸入此銀行密碼" style="width:165px;padding:6px 9px;font-size:13px;" />
+              <button class="small" onclick="saveBankPw('${esc(s.id)}')">儲存</button>
+              ${s.has_override ? `<button class="small danger" onclick="clearBankPw('${esc(s.id)}')">清除</button>` : ''}
+            </div>
+          </td>
+          <td style="text-align:right;min-width:170px;">
+            <button class="small" id="btnTest-${esc(s.id)}" onclick="testDecrypt('${esc(s.id)}')">🧪 測試解密</button>
+            <div class="test-res" id="resTest-${esc(s.id)}"></div>
+          </td>
+        </tr>`).join('');
+    }
+
+    document.getElementById('btnSaveDefaultPw').addEventListener('click', async () => {
+      const val = document.getElementById('inputDefaultPw').value.trim();
+      if (!val) { showToast('請輸入密碼'); return; }
+      const resp = await fetch('/api/settings/pdf-passwords', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ default_password: val }),
+      });
+      if (resp.ok) {
+        document.getElementById('inputDefaultPw').value = '';
+        await loadPasswords();
+        showToast('🔒 預設密碼已儲存至本機（chmod 600）');
+      } else {
+        showToast('❌ 儲存失敗');
+      }
+    });
+
+    document.getElementById('btnClearDefaultPw').addEventListener('click', async () => {
+      if (!confirm('確定清除預設帳單密碼？')) return;
+      const resp = await fetch('/api/settings/pdf-passwords', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clear_default: true }),
+      });
+      if (resp.ok) {
+        await loadPasswords();
+        showToast('🗑️ 已清除預設密碼');
+      }
+    });
+
+    window.saveBankPw = async function(sid) {
+      const inp = document.getElementById('pw-' + sid);
+      const val = (inp.value || '').trim();
+      if (!val) { showToast('請先輸入密碼'); return; }
+      const resp = await fetch('/api/settings/pdf-passwords', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bank_overrides: { [sid]: val } }),
+      });
+      if (resp.ok) {
+        inp.value = '';
+        await loadPasswords();
+        showToast('🔒 已更新個別密碼');
+      }
+    };
+
+    window.clearBankPw = async function(sid) {
+      const resp = await fetch('/api/settings/pdf-passwords', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bank_overrides: { [sid]: '' } }),
+      });
+      if (resp.ok) {
+        await loadPasswords();
+        showToast('已恢復沿用預設密碼');
+      }
+    };
+
+    window.toggleSource = async function(sid, enabled) {
+      const resp = await fetch('/api/settings/statement-sources/' + encodeURIComponent(sid), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      if (resp.ok) showToast(enabled ? '✅ 已啟用帳單來源' : '⏸️ 已停用帳單來源');
+    };
+
+    window.testDecrypt = async function(sid) {
+      const btn = document.getElementById('btnTest-' + sid);
+      const out = document.getElementById('resTest-' + sid);
+      btn.disabled = true;
+      out.className = 'test-res hint';
+      out.textContent = '抓取最新帳單解密中…';
+      try {
+        const resp = await fetch('/api/settings/pdf-passwords/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ source_id: sid }),
+        });
+        const res = await resp.json();
+        out.className = 'test-res ' + (resp.ok ? 'ok-text' : 'err-text');
+        out.textContent = res.message || (resp.ok ? '✅ 成功' : '❌ 失敗');
+      } catch (e) {
+        out.className = 'test-res err-text';
+        out.textContent = '❌ 錯誤：' + e.message;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    // TAB 3: Reporting Scopes
+    async function loadScopes() {
+      const res = await fetch('/api/settings/scopes').then(r => r.json());
+      const personal = ((res.config || {}).scopes || {}).personal || {};
+      const excAcc = new Set(personal.exclude_accounts || []);
+      const excProj = new Set(personal.exclude_projects || []);
+
+      document.getElementById('scopeAccountsGrid').innerHTML = (res.available_accounts || []).map(a => `
+        <label class="chip">
+          <input type="checkbox" name="excAcc" value="${esc(a)}" ${excAcc.has(a) ? 'checked' : ''} />
+          <span>${esc(a)}</span>
+        </label>`).join('');
+
+      document.getElementById('scopeProjectsGrid').innerHTML = (res.available_projects || []).map(p => `
+        <label class="chip">
+          <input type="checkbox" name="excProj" value="${esc(p)}" ${excProj.has(p) ? 'checked' : ''} />
+          <span>${esc(p)}</span>
+        </label>`).join('');
+    }
+
+    document.getElementById('btnSavePersonalScope').addEventListener('click', async () => {
+      const exclude_accounts = Array.from(document.querySelectorAll('input[name="excAcc"]:checked')).map(x => x.value);
+      const exclude_projects = Array.from(document.querySelectorAll('input[name="excProj"]:checked')).map(x => x.value);
+      const resp = await fetch('/api/settings/scopes/personal', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ exclude_accounts, exclude_projects }),
+      });
+      if (resp.ok) showToast('✅ 已更新個人財務排除設定（reporting.yaml）');
+      else showToast('❌ 更新失敗');
+    });
+
+    (async function init() {
+      await loadOptions();
+      toggleModeFields();
+      await Promise.all([loadRules(), loadPasswords(), loadScopes()]);
+    })();
+  </script>
+</body>
+</html>

@@ -25,3 +25,6 @@ pytest-mock>=3.12.0
 
 # YAML Config (v2.0)
 PyYAML>=6.0.0
+
+# Local PDF decryption & text extraction (bank/credit-card statements)
+pypdf[crypto]>=5.0.0

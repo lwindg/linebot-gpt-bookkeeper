@@ -243,6 +243,40 @@
       display: none;
       z-index: 100;
     }
+    .top-nav {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 16px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .top-nav a {
+      text-decoration: none;
+      color: var(--muted);
+      padding: 7px 14px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      transition: background 0.15s, color 0.15s, border-color 0.15s;
+    }
+    .top-nav a:hover {
+      background: var(--surface);
+      color: var(--text);
+      border-color: var(--border);
+    }
+    .top-nav a.active {
+      background: var(--surface-2);
+      color: var(--sky);
+      border-color: rgba(56, 189, 248, 0.45);
+    }
+    .top-nav .nav-badge {
+      margin-left: auto;
+      font-size: 12px;
+      color: var(--subtle);
+    }
     @media (max-width: 960px) {
       .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .grid-2, .grid-equal { grid-template-columns: 1fr; }
@@ -251,6 +285,12 @@
 </head>
 <body>
   <div class="wrap">
+    <nav class="top-nav">
+      <a href="/" class="active">📊 財務總覽</a>
+      <a href="/statements">📑 帳單對帳 ＆ 漏記補登</a>
+      <a href="/settings">⚙️ 自動化設定</a>
+      <span class="nav-badge">🔒 Tailscale 內網專用</span>
+    </nav>
     <header>
       <div class="title-block">
         <h1 id="pageTitle">個人財務儀表板</h1>

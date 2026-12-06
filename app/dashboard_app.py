@@ -13,13 +13,41 @@ from zoneinfo import ZoneInfo
 from flask import Flask, jsonify, render_template, request, send_file
 
 from app.quick_api_app import create_quick_api_blueprint
+from app.services.automation_settings import (
+    delete_recurring_rule,
+    get_pdf_password_status,
+    get_reporting_scopes_config,
+    list_recurring_rules,
+    save_reporting_scope_update,
+    update_pdf_passwords,
+    update_statement_source_enabled,
+    upsert_recurring_rule,
+)
+from app.services.fast_bookkeeper import _load_allowed_categories
+from app.services.gmail_scanner import GmailExpenseScanner
+from app.services.invoice_importer import InvoiceImporter, decode_csv_bytes
 from app.services.local_ledger import LocalLedger, get_default_scope, list_reporting_scopes
 from app.services.report_renderer import render_report_png
+from app.services.statement_pdf_runner import DEFAULT_TELEGRAM_CHAT_ID, StatementPdfRunner
+from app.shared.payment_resolver import _get_canonical_methods
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
+ALLOWED_NECESSITIES = [
+    "必要日常支出",
+    "想吃想買但合理",
+    "療癒性支出",
+    "衝動購物（提醒）",
+    "N/A",
+]
 
 
-def create_dashboard_app(db_path: str | Path | None = None) -> Flask:
+def create_dashboard_app(
+    db_path: str | Path | None = None,
+    *,
+    rules_path: Path | None = None,
+    password_path: Path | None = None,
+    reporting_path: Path | None = None,
+) -> Flask:
     app = Flask(
         __name__,
         template_folder=str(Path(__file__).resolve().parent / "templates"),
@@ -33,6 +61,14 @@ def create_dashboard_app(db_path: str | Path | None = None) -> Flask:
     @app.get("/")
     def index():
         return render_template("dashboard.html")
+
+    @app.get("/settings")
+    def settings_page():
+        return render_template("settings.html")
+
+    @app.get("/statements")
+    def statements_page():
+        return render_template("statements.html")
 
     @app.get("/api/meta")
     def api_meta():
@@ -144,6 +180,266 @@ def create_dashboard_app(db_path: str | Path | None = None) -> Flask:
         tmp_dir = Path(tempfile.gettempdir()) / "bookkeeper_charts"
         out_path = render_report_png(summary, trend, tmp_dir / f"report-{scope}-{month}.png")
         return send_file(str(out_path), mimetype="image/png", download_name=f"report-{scope}-{month}.png")
+
+    # ------------------------------------------------------------------
+    # Tailnet-only Settings APIs (/settings)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/settings/options")
+    def api_settings_options():
+        ledger = _ledger()
+        opts = ledger.list_filter_options(scope="all")
+        accounts = [m for m in _get_canonical_methods() if m != "N/A"]
+        known_projects = sorted(set(["日常", "社團"] + list(opts.get("projects") or [])))
+        return jsonify(
+            {
+                "status": "ok",
+                "accounts": accounts,
+                "categories": _load_allowed_categories(),
+                "necessities": ALLOWED_NECESSITIES,
+                "projects": known_projects,
+            }
+        )
+
+    @app.get("/api/settings/rules")
+    def api_settings_rules_list():
+        return jsonify({"status": "ok", "rules": list_recurring_rules(rules_path)})
+
+    @app.post("/api/settings/rules")
+    def api_settings_rules_create():
+        body = request.get_json(silent=True) or {}
+        try:
+            rule = upsert_recurring_rule(body, path=rules_path)
+            return jsonify({"status": "ok", "rule": rule, "rules": list_recurring_rules(rules_path)})
+        except ValueError as exc:
+            return jsonify({"status": "error", "error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"status": "error", "error": str(exc)}), 500
+
+    @app.put("/api/settings/rules/<rule_id>")
+    def api_settings_rules_update(rule_id: str):
+        body = request.get_json(silent=True) or {}
+        try:
+            rule = upsert_recurring_rule(body, rule_id=rule_id, path=rules_path)
+            return jsonify({"status": "ok", "rule": rule, "rules": list_recurring_rules(rules_path)})
+        except ValueError as exc:
+            return jsonify({"status": "error", "error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"status": "error", "error": str(exc)}), 500
+
+    @app.delete("/api/settings/rules/<rule_id>")
+    def api_settings_rules_delete(rule_id: str):
+        deleted = delete_recurring_rule(rule_id, path=rules_path)
+        if not deleted:
+            return jsonify({"status": "error", "error": "找不到規則"}), 404
+        return jsonify({"status": "ok", "rules": list_recurring_rules(rules_path)})
+
+    @app.post("/api/settings/rules/check-missing")
+    def api_settings_rules_check_missing():
+        scanner = GmailExpenseScanner(db_path=db_path)
+        missing = scanner.check_missing_recurring_rules(
+            dry_run=True,
+            rules=list_recurring_rules(rules_path),
+        )
+        return jsonify({"status": "ok", "missing": missing})
+
+    @app.get("/api/settings/pdf-passwords")
+    def api_settings_pdf_passwords_get():
+        return jsonify(
+            {
+                "status": "ok",
+                "passwords": get_pdf_password_status(
+                    password_path=password_path,
+                    rules_path=rules_path,
+                ),
+            }
+        )
+
+    @app.post("/api/settings/pdf-passwords")
+    def api_settings_pdf_passwords_post():
+        body = request.get_json(silent=True) or {}
+        try:
+            status = update_pdf_passwords(
+                default_password=body.get("default_password"),
+                clear_default=bool(body.get("clear_default", False)),
+                bank_overrides=body.get("bank_overrides"),
+                password_path=password_path,
+            )
+            return jsonify({"status": "ok", "passwords": status})
+        except Exception as exc:
+            return jsonify({"status": "error", "error": str(exc)}), 500
+
+    @app.post("/api/settings/pdf-passwords/test")
+    def api_settings_pdf_passwords_test():
+        body = request.get_json(silent=True) or {}
+        source_id = str(body.get("source_id") or "").strip()
+        days = max(1, min(180, int(body.get("days") or 90)))
+        if not source_id:
+            return jsonify({"status": "error", "message": "請指定 source_id"}), 400
+        try:
+            runner = StatementPdfRunner(
+                db_path=db_path,
+                password_path=password_path,
+                rules_path=rules_path,
+            )
+            res = runner.test_decrypt_source(source_id, days=days)
+            return jsonify(res), (200 if res.get("status") == "ok" else 400)
+        except Exception as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 500
+
+    @app.post("/api/settings/statement-sources/<source_id>")
+    def api_settings_statement_source_toggle(source_id: str):
+        body = request.get_json(silent=True) or {}
+        updated = update_statement_source_enabled(
+            source_id,
+            bool(body.get("enabled", True)),
+            path=rules_path,
+        )
+        if not updated:
+            return jsonify({"status": "error", "error": "找不到帳單來源"}), 404
+        return jsonify({"status": "ok", "source": updated})
+
+    @app.get("/api/settings/scopes")
+    def api_settings_scopes_get():
+        ledger = _ledger()
+        opts = ledger.list_filter_options(scope="all")
+        cfg = get_reporting_scopes_config(reporting_path)
+        accounts = sorted(set([m for m in _get_canonical_methods() if m != "N/A"] + list(opts.get("payments") or [])))
+        projects = sorted(set(["日常", "社團"] + list(opts.get("projects") or [])))
+        return jsonify(
+            {
+                "status": "ok",
+                "config": cfg,
+                "available_accounts": accounts,
+                "available_projects": projects,
+            }
+        )
+
+    @app.put("/api/settings/scopes/<scope_id>")
+    def api_settings_scopes_put(scope_id: str):
+        body = request.get_json(silent=True) or {}
+        try:
+            cfg = save_reporting_scope_update(
+                scope_id,
+                label=body.get("label"),
+                exclude_accounts=body.get("exclude_accounts"),
+                exclude_projects=body.get("exclude_projects"),
+                include_accounts=body.get("include_accounts"),
+                include_projects=body.get("include_projects"),
+                path=reporting_path,
+            )
+            return jsonify({"status": "ok", "config": cfg})
+        except ValueError as exc:
+            return jsonify({"status": "error", "error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"status": "error", "error": str(exc)}), 500
+
+    # ------------------------------------------------------------------
+    # Statements & Pending Candidates APIs (/statements)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/statements/recent")
+    def api_statements_recent():
+        days = max(1, min(180, int(request.args.get("days") or 50)))
+        source_id = (request.args.get("source_id") or "").strip() or None
+        try:
+            runner = StatementPdfRunner(
+                db_path=db_path,
+                password_path=password_path,
+                rules_path=rules_path,
+            )
+            stmts = runner.list_recent_statements(days=days, source_id=source_id)
+            return jsonify({"status": "ok", "statements": stmts, "runs": runner.list_runs(limit=30)})
+        except Exception as exc:
+            return jsonify({"status": "error", "error": str(exc)}), 500
+
+    @app.post("/api/statements/reconcile")
+    def api_statements_reconcile():
+        body = request.get_json(silent=True) or {}
+        source_id = str(body.get("source_id") or "").strip()
+        message_id = str(body.get("message_id") or "").strip()
+        notify_tg = bool(body.get("notify_telegram", True))
+        dry_run = bool(body.get("dry_run", False))
+        force = bool(body.get("force", False))
+        if not source_id or not message_id:
+            return jsonify({"status": "error", "message": "缺少 source_id 或 message_id"}), 400
+        try:
+            runner = StatementPdfRunner(
+                db_path=db_path,
+                password_path=password_path,
+                rules_path=rules_path,
+            )
+            res = runner.process_statement(
+                source_id=source_id,
+                message_id=message_id,
+                user_id=os.getenv("TELEGRAM_CHAT_ID", DEFAULT_TELEGRAM_CHAT_ID),
+                notify_telegram=notify_tg,
+                dry_run=dry_run,
+                force=force,
+            )
+            code = 200 if res.get("status") in ("ok", "dry_run", "already_exists") else 400
+            return jsonify(res), code
+        except Exception as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 500
+
+    @app.get("/api/candidates")
+    def api_candidates_list():
+        scanner = GmailExpenseScanner(db_path=db_path)
+        limit = max(1, min(100, int(request.args.get("limit") or 40)))
+        return jsonify({"status": "ok", "candidates": scanner.list_pending_candidates(limit=limit)})
+
+    @app.post("/api/candidates/<int:candidate_id>/book")
+    def api_candidates_book(candidate_id: int):
+        scanner = GmailExpenseScanner(db_path=db_path)
+        body = request.get_json(silent=True) or {}
+        payment_method = str(body.get("payment_method") or "").strip() or None
+        book_mode = str(body.get("book_mode") or "").strip() or None
+        res = scanner.book_candidate(
+            candidate_id,
+            user_id=os.getenv("TELEGRAM_CHAT_ID", DEFAULT_TELEGRAM_CHAT_ID),
+            payment_method=payment_method,
+            book_mode=book_mode,
+        )
+        code = 200 if res.get("status") in ("ok", "already_resolved") else 400
+        return jsonify(res), code
+
+    @app.post("/api/candidates/<int:candidate_id>/ignore")
+    def api_candidates_ignore(candidate_id: int):
+        scanner = GmailExpenseScanner(db_path=db_path)
+        res = scanner.ignore_candidate(candidate_id)
+        code = 200 if res.get("status") == "ok" else 404
+        return jsonify(res), code
+
+    # ------------------------------------------------------------------
+    # Cloud Invoice CSV Pool APIs (/statements)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/invoices")
+    def api_invoices_list():
+        importer = InvoiceImporter(db_path=db_path)
+        limit = max(1, min(200, int(request.args.get("limit") or 60)))
+        return jsonify({"status": "ok", "invoices": importer.list_invoices(limit=limit)})
+
+    @app.post("/api/invoices/import")
+    def api_invoices_import():
+        raw_text = ""
+        dry_run = False
+        if "file" in request.files:
+            fh = request.files["file"]
+            raw_text = decode_csv_bytes(fh.read())
+            dry_run = str(request.form.get("dry_run") or "").lower() in ("1", "true", "yes")
+        else:
+            body = request.get_json(silent=True) or {}
+            raw_text = str(body.get("csv_text") or "")
+            dry_run = bool(body.get("dry_run", False))
+        if not raw_text.strip():
+            return jsonify({"status": "error", "message": "請上傳非空的雲端發票 CSV 檔案"}), 400
+        try:
+            importer = InvoiceImporter(db_path=db_path)
+            res = importer.import_csv(raw_text, dry_run=dry_run)
+            return jsonify(res)
+        except Exception as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 400
 
     return app
 

@@ -313,6 +313,9 @@ class LockService:
                 "台新" if cfg.bank_key == "taishin" else
                 "華南" if cfg.bank_key == "huanan" else
                 "富邦" if cfg.bank_key == "fubon" else
+                "永豐" if cfg.bank_key == "sinopac" else
+                "聯邦" if cfg.bank_key == "union" else
+                "星展" if cfg.bank_key == "dbs" else
                 bank
             )
             self.set_reconcile_lock(bank=bank_display, period=period)

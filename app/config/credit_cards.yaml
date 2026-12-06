@@ -12,17 +12,23 @@ banks:
         - FlyGo 信用卡
 
     # Statement parsing: map section headers/keywords to payment methods.
-    # The first matched rule wins.
+    # The first matched rule wins. (Both GoGo and FlyGo are now branded "Richart卡",
+    # so match specific FlyGo/last4 tokens before GoGo tokens.)
     statement_section_map:
+      - match:
+          contains_any:
+            - "FlyGo"
+            - "原FlyGo"
+            - "鈦金商務"
+            - "3900"
+        payment_method: "FlyGo 信用卡"
       - match:
           contains_any:
             - "@GoGoicash"
             - "GoGo"
+            - "原@GoGo"
+            - "御璽"
         payment_method: "台新狗卡"
-      - match:
-          contains_any:
-            - "FlyGo"
-        payment_method: "FlyGo 信用卡"
 
   huanan:
     reconcile:
@@ -70,3 +76,17 @@ banks:
             - "聯邦綠卡"
             - "綠卡"
         payment_method: "聯邦綠卡"
+
+  dbs:
+    reconcile:
+      payment_methods_default:
+        - 星展永續卡
+
+    statement_section_map:
+      - match:
+          contains_any:
+            - "星展"
+            - "永續"
+            - "DBS"
+            - "eco"
+        payment_method: "星展永續卡"
