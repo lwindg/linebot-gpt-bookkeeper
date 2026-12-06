@@ -575,15 +575,16 @@ def _build_entries_for_ingest(
             收款支付對象=counterparty,
             附註=str(raw.get("附註") or "").strip(),
         )
-        # Preserve explicit_date flag temporarily for batch ID generation.
-        setattr(entry, "_explicit_date", explicit_date)
+        # Only treat non-today dates as backdated (which fall back to 23:59 / meal hint).
+        # Today's transactions without an explicit time should always use current Taipei time.
+        setattr(entry, "_is_backdated", bool(explicit_date and date_str != today_str))
         entries.append(entry)
 
     # Assign transaction IDs for any entries that did not explicitly specify one.
     missing_id_entries = [e for e in entries if not e.交易ID]
     if missing_id_entries:
         first = missing_id_entries[0]
-        use_current_time = not bool(getattr(first, "_explicit_date", False))
+        use_current_time = not bool(getattr(first, "_is_backdated", False))
         batch_id = build_batch_id(
             first.日期,
             first.時間,
@@ -593,8 +594,8 @@ def _build_entries_for_ingest(
         assign_transaction_ids(missing_id_entries, batch_id)
 
     for e in entries:
-        if hasattr(e, "_explicit_date"):
-            delattr(e, "_explicit_date")
+        if hasattr(e, "_is_backdated"):
+            delattr(e, "_is_backdated")
 
     return entries
 

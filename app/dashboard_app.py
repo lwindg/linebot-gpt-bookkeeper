@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from flask import Flask, jsonify, render_template, request, send_file
 
+from app.quick_api_app import create_quick_api_blueprint
 from app.services.local_ledger import LocalLedger, get_default_scope, list_reporting_scopes
 from app.services.report_renderer import render_report_png
 
@@ -24,6 +25,7 @@ def create_dashboard_app(db_path: str | Path | None = None) -> Flask:
         template_folder=str(Path(__file__).resolve().parent / "templates"),
     )
     app.config["JSON_AS_ASCII"] = False
+    app.register_blueprint(create_quick_api_blueprint())
 
     def _ledger() -> LocalLedger:
         return LocalLedger(db_path)
@@ -88,12 +90,35 @@ def create_dashboard_app(db_path: str | Path | None = None) -> Flask:
             project=(request.args.get("project") or "").strip() or None,
             necessity=(request.args.get("necessity") or "").strip() or None,
             tx_type=(request.args.get("tx_type") or "").strip() or None,
+            advance_status=(request.args.get("advance_status") or "").strip() or None,
             q=(request.args.get("q") or "").strip() or None,
             scope=scope,
             limit=max(1, min(500, int(request.args.get("limit") or 200))),
             offset=max(0, int(request.args.get("offset") or 0)),
         )
         return jsonify({"status": "ok", "result": res})
+
+    @app.get("/api/advances")
+    def api_advances():
+        ledger = _ledger()
+        scope = (request.args.get("scope") or "").strip() or get_default_scope()
+        return jsonify({"status": "ok", "result": ledger.get_advance_summary(scope=scope)})
+
+    @app.post("/api/advances/settle")
+    def api_advances_settle():
+        ledger = _ledger()
+        body = request.get_json(silent=True) or {}
+        project = str(body.get("project") or "").strip()
+        force = bool(body.get("force", False))
+        record_surplus = bool(body.get("record_surplus_as_income", False))
+        res = ledger.settle_project_advances(
+            project,
+            force=force,
+            record_surplus_as_income=record_surplus,
+            sync_before=not force,
+        )
+        code = 200 if res.get("status") in ("ok", "needs_confirm", "empty") else 500
+        return jsonify(res), code
 
     @app.post("/api/sync")
     def api_sync():

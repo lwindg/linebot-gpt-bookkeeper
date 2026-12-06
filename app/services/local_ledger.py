@@ -27,6 +27,9 @@ INCOME_TX_TYPES = ("收入",)
 # Internal asset movements should never inflate expense or income totals,
 # even when double-entry transfers emit an "收入" leg or a legacy row was tagged "支出".
 CASHFLOW_EXCLUDED_CATEGORIES = ("系統/提款", "系統/轉帳", "系統/換匯", "系統/繳卡費")
+# Money paid on behalf of others ("代墊") or already reimbursed ("已收款") is
+# tracked in the receivable advance pool, not personal spending.
+ADVANCE_EXCLUDED_STATUSES = ("代墊", "已收款")
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = _REPO_ROOT / "data" / "ledger.db"
@@ -551,27 +554,29 @@ class LocalLedger:
         exp_ph = ",".join("?" for _ in EXPENSE_TX_TYPES)
         inc_ph = ",".join("?" for _ in INCOME_TX_TYPES)
         cf_ph = ",".join("?" for _ in CASHFLOW_EXCLUDED_CATEGORIES)
+        adv_ph = ",".join("?" for _ in ADVANCE_EXCLUDED_STATUSES)
         not_cf = f"COALESCE(category, '') NOT IN ({cf_ph})"
+        not_adv = f"COALESCE(advance_status, '無') NOT IN ({adv_ph})"
+        exp_cond = f"tx_type IN ({exp_ph}) AND {not_cf} AND {not_adv}"
+        exp_params = (*EXPENSE_TX_TYPES, *CASHFLOW_EXCLUDED_CATEGORIES, *ADVANCE_EXCLUDED_STATUSES)
         scope_sql, scope_params, scope_id, scope_label = resolve_scope_filter(scope)
 
         with self._connect() as conn:
             totals_row = conn.execute(
                 f"""
                 SELECT
-                    COALESCE(SUM(CASE WHEN tx_type IN ({exp_ph}) AND {not_cf} THEN twd_amount ELSE 0 END), 0) AS total_expense,
+                    COALESCE(SUM(CASE WHEN {exp_cond} THEN twd_amount ELSE 0 END), 0) AS total_expense,
                     COALESCE(SUM(CASE WHEN tx_type IN ({inc_ph}) AND {not_cf} THEN twd_amount ELSE 0 END), 0) AS total_income,
-                    SUM(CASE WHEN tx_type IN ({exp_ph}) AND {not_cf} THEN 1 ELSE 0 END) AS expense_count,
+                    SUM(CASE WHEN {exp_cond} THEN 1 ELSE 0 END) AS expense_count,
                     COUNT(*) AS total_count
                 FROM transactions
                 WHERE archived = 0 AND {scope_sql} AND date >= ? AND date <= ?
                 """,
                 (
-                    *EXPENSE_TX_TYPES,
-                    *CASHFLOW_EXCLUDED_CATEGORIES,
+                    *exp_params,
                     *INCOME_TX_TYPES,
                     *CASHFLOW_EXCLUDED_CATEGORIES,
-                    *EXPENSE_TX_TYPES,
-                    *CASHFLOW_EXCLUDED_CATEGORIES,
+                    *exp_params,
                     *scope_params,
                     start_date,
                     end_date,
@@ -599,9 +604,9 @@ class LocalLedger:
                     f"""
                     SELECT COALESCE(SUM(twd_amount), 0) AS prev_exp
                     FROM transactions
-                    WHERE archived = 0 AND {scope_sql} AND tx_type IN ({exp_ph}) AND {not_cf} AND date >= ? AND date <= ?
+                    WHERE archived = 0 AND {scope_sql} AND {exp_cond} AND date >= ? AND date <= ?
                     """,
-                    (*scope_params, *EXPENSE_TX_TYPES, *CASHFLOW_EXCLUDED_CATEGORIES, compare_start, compare_end),
+                    (*scope_params, *exp_params, compare_start, compare_end),
                 ).fetchone()
                 prev_expense = float(prev_row["prev_exp"] or 0.0)
                 if prev_expense > 0:
@@ -614,13 +619,13 @@ class LocalLedger:
                            SUM(twd_amount) AS amount,
                            COUNT(*) AS count
                     FROM transactions
-                    WHERE archived = 0 AND {scope_sql} AND tx_type IN ({exp_ph}) AND {not_cf} AND date >= ? AND date <= ?
+                    WHERE archived = 0 AND {scope_sql} AND {exp_cond} AND date >= ? AND date <= ?
                     GROUP BY name
                     HAVING amount != 0
                     ORDER BY amount DESC
                     LIMIT ?
                     """,
-                    (*scope_params, *EXPENSE_TX_TYPES, *CASHFLOW_EXCLUDED_CATEGORIES, start_date, end_date, limit),
+                    (*scope_params, *exp_params, start_date, end_date, limit),
                 ).fetchall()
                 out = []
                 for r in rows:
@@ -639,11 +644,11 @@ class LocalLedger:
                 f"""
                 SELECT date, item, category, payment_method, necessity, project, twd_amount
                 FROM transactions
-                WHERE archived = 0 AND {scope_sql} AND tx_type IN ({exp_ph}) AND {not_cf} AND date >= ? AND date <= ? AND twd_amount > 0
+                WHERE archived = 0 AND {scope_sql} AND {exp_cond} AND date >= ? AND date <= ? AND twd_amount > 0
                 ORDER BY twd_amount DESC, date DESC
                 LIMIT 10
                 """,
-                (*scope_params, *EXPENSE_TX_TYPES, *CASHFLOW_EXCLUDED_CATEGORIES, start_date, end_date),
+                (*scope_params, *exp_params, start_date, end_date),
             ).fetchall()
             top_expenses = [dict(r) for r in top_expenses_rows]
 
@@ -651,11 +656,11 @@ class LocalLedger:
                 f"""
                 SELECT date, SUM(twd_amount) AS amount, COUNT(*) AS count
                 FROM transactions
-                WHERE archived = 0 AND {scope_sql} AND tx_type IN ({exp_ph}) AND {not_cf} AND date >= ? AND date <= ?
+                WHERE archived = 0 AND {scope_sql} AND {exp_cond} AND date >= ? AND date <= ?
                 GROUP BY date
                 ORDER BY date ASC
                 """,
-                (*scope_params, *EXPENSE_TX_TYPES, *CASHFLOW_EXCLUDED_CATEGORIES, start_date, end_date),
+                (*scope_params, *exp_params, start_date, end_date),
             ).fetchall()
             daily_series = [{"date": str(r["date"]), "amount": round(float(r["amount"] or 0)), "count": int(r["count"])} for r in daily_rows]
 
@@ -712,28 +717,30 @@ class LocalLedger:
         exp_ph = ",".join("?" for _ in EXPENSE_TX_TYPES)
         inc_ph = ",".join("?" for _ in INCOME_TX_TYPES)
         cf_ph = ",".join("?" for _ in CASHFLOW_EXCLUDED_CATEGORIES)
+        adv_ph = ",".join("?" for _ in ADVANCE_EXCLUDED_STATUSES)
         ym_ph = ",".join("?" for _ in ym_list)
         not_cf = f"COALESCE(category, '') NOT IN ({cf_ph})"
+        not_adv = f"COALESCE(advance_status, '無') NOT IN ({adv_ph})"
+        exp_cond = f"tx_type IN ({exp_ph}) AND {not_cf} AND {not_adv}"
+        exp_params = (*EXPENSE_TX_TYPES, *CASHFLOW_EXCLUDED_CATEGORIES, *ADVANCE_EXCLUDED_STATUSES)
         scope_sql, scope_params, _scope_id, _scope_label = resolve_scope_filter(scope)
 
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
                 SELECT year_month,
-                       COALESCE(SUM(CASE WHEN tx_type IN ({exp_ph}) AND {not_cf} THEN twd_amount ELSE 0 END), 0) AS expense,
+                       COALESCE(SUM(CASE WHEN {exp_cond} THEN twd_amount ELSE 0 END), 0) AS expense,
                        COALESCE(SUM(CASE WHEN tx_type IN ({inc_ph}) AND {not_cf} THEN twd_amount ELSE 0 END), 0) AS income,
-                       SUM(CASE WHEN tx_type IN ({exp_ph}) AND {not_cf} THEN 1 ELSE 0 END) AS count
+                       SUM(CASE WHEN {exp_cond} THEN 1 ELSE 0 END) AS count
                 FROM transactions
                 WHERE archived = 0 AND {scope_sql} AND year_month IN ({ym_ph})
                 GROUP BY year_month
                 """,
                 (
-                    *EXPENSE_TX_TYPES,
-                    *CASHFLOW_EXCLUDED_CATEGORIES,
+                    *exp_params,
                     *INCOME_TX_TYPES,
                     *CASHFLOW_EXCLUDED_CATEGORIES,
-                    *EXPENSE_TX_TYPES,
-                    *CASHFLOW_EXCLUDED_CATEGORIES,
+                    *exp_params,
                     *scope_params,
                     *ym_list,
                 ),
@@ -789,6 +796,7 @@ class LocalLedger:
         project: str | None = None,
         necessity: str | None = None,
         tx_type: str | None = None,
+        advance_status: str | None = None,
         q: str | None = None,
         scope: str | None = None,
         limit: int = 200,
@@ -822,6 +830,9 @@ class LocalLedger:
         if tx_type:
             clauses.append("tx_type = ?")
             params.append(tx_type)
+        if advance_status:
+            clauses.append("advance_status = ?")
+            params.append(advance_status)
         if q:
             like = f"%{q.strip()}%"
             clauses.append("(item LIKE ? OR detail LIKE ? OR note LIKE ? OR category LIKE ? OR counterparty LIKE ?)")
@@ -851,6 +862,237 @@ class LocalLedger:
             "total_count": int(agg["cnt"] or 0),
             "total_twd": round(float(agg["total"] or 0.0)),
             "items": [dict(r) for r in rows],
+        }
+
+    # ------------------------------------------------------------------
+    # Advance receivable / payable summary & smart settlement
+    # ------------------------------------------------------------------
+    def get_advance_summary(self, *, scope: str | None = None) -> dict[str, Any]:
+        scope_sql, scope_params, scope_id, scope_label = resolve_scope_filter(scope)
+        with self._connect() as conn:
+            rec_rows = conn.execute(
+                f"""
+                SELECT COALESCE(NULLIF(project, ''), '日常') AS project,
+                       COALESCE(SUM(CASE WHEN twd_amount > 0 THEN twd_amount ELSE 0 END), 0) AS paid_out,
+                       COALESCE(SUM(CASE WHEN twd_amount < 0 THEN -twd_amount ELSE 0 END), 0) AS repaid,
+                       COALESCE(SUM(twd_amount), 0) AS balance,
+                       COUNT(*) AS count,
+                       MAX(date) AS latest_date
+                FROM transactions
+                WHERE archived = 0 AND {scope_sql} AND advance_status = '代墊'
+                GROUP BY project
+                ORDER BY latest_date DESC, balance DESC
+                """,
+                scope_params,
+            ).fetchall()
+
+            pay_rows = conn.execute(
+                f"""
+                SELECT COALESCE(NULLIF(project, ''), '日常') AS project,
+                       COALESCE(NULLIF(counterparty, ''), '未填對象') AS counterparty,
+                       COALESCE(SUM(twd_amount), 0) AS balance,
+                       COUNT(*) AS count,
+                       MAX(date) AS latest_date
+                FROM transactions
+                WHERE archived = 0 AND {scope_sql} AND advance_status = '需支付'
+                GROUP BY project, counterparty
+                ORDER BY latest_date DESC, balance DESC
+                """,
+                scope_params,
+            ).fetchall()
+
+        receivables = [
+            {
+                "project": str(r["project"]),
+                "paid_out": round(float(r["paid_out"] or 0)),
+                "repaid": round(float(r["repaid"] or 0)),
+                "balance": round(float(r["balance"] or 0)),
+                "count": int(r["count"] or 0),
+                "latest_date": str(r["latest_date"] or ""),
+            }
+            for r in rec_rows
+        ]
+        payables = [
+            {
+                "project": str(r["project"]),
+                "counterparty": str(r["counterparty"]),
+                "balance": round(float(r["balance"] or 0)),
+                "count": int(r["count"] or 0),
+                "latest_date": str(r["latest_date"] or ""),
+            }
+            for r in pay_rows
+        ]
+        return {
+            "scope": scope_id,
+            "scope_label": scope_label,
+            "total_receivable": sum(x["balance"] for x in receivables),
+            "total_payable": sum(x["balance"] for x in payables),
+            "receivables": receivables,
+            "payables": payables,
+        }
+
+    def settle_project_advances(
+        self,
+        project: str,
+        *,
+        force: bool = False,
+        record_surplus_as_income: bool = False,
+        surplus_payment_method: str = "合庫",
+        sync_before: bool = True,
+    ) -> dict[str, Any]:
+        """Settle all active '代墊' rows in a project -> '已收款'.
+
+        Safety policy:
+        - balance == 0: settles immediately.
+        - balance > 0 (unpaid) and not force: returns status='needs_confirm', reason='unpaid_balance'.
+        - balance < 0 (overpaid surplus) and not force: returns status='needs_confirm', reason='surplus'.
+        """
+        proj = (project or "").strip()
+        if not proj:
+            return {"status": "error", "message": "請指定要結清的專案名稱。"}
+
+        if sync_before:
+            try:
+                self.sync_from_notion(full=False)
+            except Exception as exc:
+                logger.warning("Incremental sync skipped before settle: %s", exc)
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT page_id, transaction_id, date, item, twd_amount, payment_method, counterparty
+                FROM transactions
+                WHERE archived = 0 AND project = ? AND advance_status = '代墊'
+                ORDER BY date ASC
+                """,
+                (proj,),
+            ).fetchall()
+
+        if not rows:
+            return {"status": "empty", "project": proj, "message": f"ℹ️ 專案「{proj}」目前沒有待收回的代墊紀錄。"}
+
+        paid_out = round(sum(float(r["twd_amount"]) for r in rows if float(r["twd_amount"] or 0) > 0))
+        repaid = round(sum(-float(r["twd_amount"]) for r in rows if float(r["twd_amount"] or 0) < 0))
+        balance = round(sum(float(r["twd_amount"] or 0) for r in rows))
+
+        if balance > 0 and not force:
+            return {
+                "status": "needs_confirm",
+                "reason": "unpaid_balance",
+                "project": proj,
+                "count": len(rows),
+                "paid_out": paid_out,
+                "repaid": repaid,
+                "balance": balance,
+                "message": f"⚠️ 「{proj}」尚有待收回餘額 NT${balance:,}（墊出 NT${paid_out:,}／已收 NT${repaid:,}，共 {len(rows)} 筆），尚未歸零。",
+            }
+
+        if balance < 0 and not force:
+            surplus = abs(balance)
+            return {
+                "status": "needs_confirm",
+                "reason": "surplus",
+                "project": proj,
+                "count": len(rows),
+                "paid_out": paid_out,
+                "repaid": repaid,
+                "balance": balance,
+                "surplus": surplus,
+                "message": f"💡 「{proj}」已收齊，且多收零頭 NT${surplus:,}（墊出 NT${paid_out:,}／實收 NT${repaid:,}，共 {len(rows)} 筆）。",
+            }
+
+        # Perform Notion PATCH for every page_id -> 代墊狀態 = 已收款
+        if not NOTION_TOKEN:
+            return {"status": "error", "message": "NOTION_TOKEN not configured"}
+        headers = {
+            "Authorization": f"Bearer {NOTION_TOKEN}",
+            "Content-Type": "application/json",
+            "Notion-Version": NOTION_VERSION,
+        }
+        settled_ids: list[str] = []
+        failed_ids: list[str] = []
+        for r in rows:
+            pid = str(r["page_id"])
+            if pid.startswith("local:"):
+                settled_ids.append(pid)
+                continue
+            try:
+                resp = requests.patch(
+                    f"https://api.notion.com/v1/pages/{pid}",
+                    json={"properties": {"代墊狀態": {"select": {"name": "已收款"}}}},
+                    headers=headers,
+                    timeout=15,
+                )
+                if resp.status_code == 200:
+                    settled_ids.append(pid)
+                else:
+                    logger.error("Failed to settle page %s: %s %s", pid, resp.status_code, resp.text[:200])
+                    failed_ids.append(pid)
+            except Exception as exc:
+                logger.error("Exception settling page %s: %s", pid, exc)
+                failed_ids.append(pid)
+
+        if settled_ids:
+            ph = ",".join("?" for _ in settled_ids)
+            with self._connect() as conn:
+                conn.execute(f"UPDATE transactions SET advance_status = '已收款' WHERE page_id IN ({ph})", settled_ids)
+
+        surplus_recorded = 0
+        if record_surplus_as_income and balance < 0 and not failed_ids:
+            from app.pipeline.normalize import build_batch_id
+            from app.services.notion_service import NotionService
+
+            surplus_amt = abs(balance)
+            today_str = datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d")
+            tx_id = build_batch_id(today_str, use_current_time=True)
+            # Pick last repayment's payment method if available
+            repay_methods = [str(r["payment_method"]) for r in rows if float(r["twd_amount"] or 0) < 0 and str(r["payment_method"] or "") not in ("", "N/A")]
+            pay_method = repay_methods[-1] if repay_methods else surplus_payment_method
+            surplus_entry = BookkeepingEntry(
+                intent="bookkeeping",
+                日期=today_str,
+                時間=None,
+                品項=f"{proj} 代墊零頭溢收",
+                原幣別="TWD",
+                原幣金額=float(surplus_amt),
+                匯率=1.0,
+                付款方式=pay_method,
+                交易ID=tx_id,
+                明細說明=f"團費代墊結清溢收（墊出 {paid_out}／實收 {repaid}）",
+                分類="收入/其他",
+                交易類型="收入",
+                專案=proj,
+                必要性="N/A",
+                代墊狀態="無",
+                收款支付對象="團員",
+                附註="",
+            )
+            if NotionService().create_page(surplus_entry):
+                surplus_recorded = surplus_amt
+                try:
+                    self.upsert_rows([_entry_to_row(surplus_entry)])
+                except Exception:
+                    pass
+
+        if failed_ids:
+            return {
+                "status": "partial",
+                "project": proj,
+                "settled_count": len(settled_ids),
+                "failed_count": len(failed_ids),
+                "message": f"⚠️ 「{proj}」已結清 {len(settled_ids)} 筆，另有 {len(failed_ids)} 筆更新失敗。",
+            }
+
+        extra = f"（並已將零頭 NT${surplus_recorded:,} 記為「收入/其他」）" if surplus_recorded else ""
+        return {
+            "status": "ok",
+            "project": proj,
+            "settled_count": len(settled_ids),
+            "paid_out": paid_out,
+            "repaid": repaid,
+            "balance": balance,
+            "surplus_recorded": surplus_recorded,
+            "message": f"✅ 已將「{proj}」共 {len(settled_ids)} 筆代墊結清為「已收款」{extra}！",
         }
 
 

@@ -302,3 +302,67 @@ def test_reporting_scopes_exclude_company_and_custodial_accounts(tmp_path: Path)
     all_scope = ledger.get_monthly_summary("2026-12", scope="all")
     assert all_scope["total_expense"] == 21000
     assert all_scope["expense_count"] == 3
+
+
+def test_advances_excluded_from_personal_expense_and_smart_settle(tmp_path: Path) -> None:
+    ledger = LocalLedger(tmp_path / "adv.db")
+    base = {
+        "batch_id": "",
+        "date": "2026-12-05",
+        "year_month": "2026-12",
+        "currency": "TWD",
+        "fx_rate": 1.0,
+        "fee": 0.0,
+        "category": "交通/車資",
+        "category_l1": "交通",
+        "category_l2": "交通/車資",
+        "project": "20261204-05 奇萊南華",
+        "payment_method": "合庫",
+        "necessity": "必要日常支出",
+        "tx_type": "支出",
+        "counterparty": "團員",
+        "detail": "",
+        "note": "",
+        "last_edited_time": "2026-12-05T10:00:00Z",
+        "archived": 0,
+    }
+    ledger.upsert_rows(
+        [
+            {**base, "page_id": "local:a1", "transaction_id": "a1", "item": "延時費", "original_amount": 200.0, "twd_amount": 200.0, "advance_status": "無", "counterparty": ""},
+            {**base, "page_id": "local:a2", "transaction_id": "a2", "item": "車資代墊", "original_amount": 3000.0, "twd_amount": 3000.0, "advance_status": "代墊"},
+            {**base, "page_id": "local:a3", "transaction_id": "a3", "item": "已結舊帳", "original_amount": 1000.0, "twd_amount": 1000.0, "advance_status": "已收款"},
+            {**base, "page_id": "local:a4", "transaction_id": "a4", "item": "收回部分", "original_amount": -1000.0, "twd_amount": -1000.0, "advance_status": "代墊"},
+        ]
+    )
+
+    # Personal spending must only count the NT$200 self-paid row
+    summary = ledger.get_monthly_summary("2026-12", scope="personal")
+    assert summary["total_expense"] == 200
+    assert summary["expense_count"] == 1
+
+    # Receivable pool: paid_out=3000, repaid=1000, balance=2000
+    adv = ledger.get_advance_summary(scope="personal")
+    assert adv["total_receivable"] == 2000
+    assert adv["receivables"][0]["paid_out"] == 3000
+    assert adv["receivables"][0]["repaid"] == 1000
+
+    # Unpaid balance (>0) requires confirmation
+    r1 = ledger.settle_project_advances("20261204-05 奇萊南華", force=False, sync_before=False)
+    assert r1["status"] == "needs_confirm"
+    assert r1["reason"] == "unpaid_balance"
+    assert r1["balance"] == 2000
+
+    # Add overpaid repayment (-2080 -> surplus 80)
+    ledger.upsert_rows(
+        [{**base, "page_id": "local:a5", "transaction_id": "a5", "item": "收回尾款湊整", "original_amount": -2080.0, "twd_amount": -2080.0, "advance_status": "代墊"}]
+    )
+    r2 = ledger.settle_project_advances("20261204-05 奇萊南華", force=False, sync_before=False)
+    assert r2["status"] == "needs_confirm"
+    assert r2["reason"] == "surplus"
+    assert r2["surplus"] == 80
+
+    # Force settle marks all local:* rows as 已收款
+    r3 = ledger.settle_project_advances("20261204-05 奇萊南華", force=True, sync_before=False)
+    assert r3["status"] == "ok"
+    assert r3["settled_count"] == 3
+    assert ledger.get_advance_summary(scope="personal")["total_receivable"] == 0

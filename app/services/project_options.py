@@ -19,7 +19,11 @@ logger = logging.getLogger(__name__)
 _PROJECT_OPTIONS_CACHE_KEY = "project_options"
 
 
-def get_project_options(kv_store: Optional[KVStore] = None) -> Tuple[Optional[List[str]], Optional[str]]:
+def get_project_options(
+    kv_store: Optional[KVStore] = None,
+    *,
+    force_refresh: bool = False,
+) -> Tuple[Optional[List[str]], Optional[str]]:
     """
     Fetch project options from Notion API or Make.com webhook, with KV cache.
 
@@ -27,11 +31,12 @@ def get_project_options(kv_store: Optional[KVStore] = None) -> Tuple[Optional[Li
         (options, error_code)
     """
     kv_store = kv_store or KVStore()
-    cached = kv_store.get(_PROJECT_OPTIONS_CACHE_KEY) if kv_store else None
-    if isinstance(cached, dict):
-        options = cached.get("options")
-        if isinstance(options, list):
-            return options, None
+    if not force_refresh:
+        cached = kv_store.get(_PROJECT_OPTIONS_CACHE_KEY) if kv_store else None
+        if isinstance(cached, dict):
+            options = cached.get("options")
+            if isinstance(options, list):
+                return options, None
 
     # Try Notion API first if enabled
     if USE_NOTION_API and NOTION_TOKEN:

@@ -288,6 +288,34 @@
       </div>
     </section>
 
+    <section class="card" id="advanceSection" style="margin-bottom: 18px;">
+      <div class="card-head">
+        <h2>待收回代墊 ＆ 待支付結算 <span class="hint">（代墊與已收款已自動從個人支出排除；點擊專案看明細或一鍵結清）</span></h2>
+        <div style="display:flex;gap:12px;align-items:center;font-size:13.5px;">
+          <span>待收回：<strong id="advRecTotal" style="color:var(--amber)">—</strong></span>
+          <span>待支付：<strong id="advPayTotal" style="color:var(--rose)">—</strong></span>
+        </div>
+      </div>
+      <div class="table-wrap" style="max-height:240px;">
+        <table>
+          <thead>
+            <tr>
+              <th>專案</th>
+              <th>最後日期</th>
+              <th class="num">墊出</th>
+              <th class="num">已收回</th>
+              <th class="num">待收餘額</th>
+              <th class="num">筆數</th>
+              <th class="num">操作</th>
+            </tr>
+          </thead>
+          <tbody id="advBody">
+            <tr><td colspan="7" style="text-align:center;color:var(--muted)">載入中…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="grid-2">
       <div class="card">
         <div class="card-head">
@@ -735,14 +763,109 @@
       });
     }
 
+    async function loadAdvances() {
+      const resp = await fetch(`/api/advances?scope=${encodeURIComponent(state.scope)}`);
+      const data = await resp.json();
+      const res = data.result || { total_receivable: 0, total_payable: 0, receivables: [], payables: [] };
+      document.getElementById("advRecTotal").textContent = fmtNtd(res.total_receivable);
+      document.getElementById("advPayTotal").textContent = fmtNtd(res.total_payable);
+
+      const tbody = document.getElementById("advBody");
+      const rows = res.receivables || [];
+      if (!rows.length) {
+        tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--muted)">🎉 目前沒有未結清的待收回代墊</td></tr>`;
+        return;
+      }
+      const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+      tbody.innerHTML = rows.map(r => {
+        const balColor = r.balance === 0 ? "var(--emerald)" : (r.balance < 0 ? "var(--sky)" : "var(--amber)");
+        const balLabel = r.balance === 0 ? "NT$0（可結清）" : (r.balance < 0 ? `${fmtNtd(r.balance)}（溢收）` : fmtNtd(r.balance));
+        return `
+          <tr>
+            <td><a href="#" data-adv-proj="${esc(r.project)}" style="color:var(--sky);text-decoration:none;font-weight:600">${esc(r.project)}</a></td>
+            <td style="white-space:nowrap">${esc(r.latest_date)}</td>
+            <td class="num">${fmtNtd(r.paid_out)}</td>
+            <td class="num">${fmtNtd(r.repaid)}</td>
+            <td class="num" style="color:${balColor};font-weight:700">${balLabel}</td>
+            <td class="num">${r.count} 筆</td>
+            <td class="num"><button data-settle-proj="${esc(r.project)}" style="padding:4px 10px;font-size:12.5px">結清</button></td>
+          </tr>
+        `;
+      }).join("");
+
+      tbody.querySelectorAll("[data-adv-proj]").forEach(a => {
+        a.addEventListener("click", (e) => {
+          e.preventDefault();
+          const proj = a.getAttribute("data-adv-proj");
+          loadTransactions({ projectOverride: proj, advanceStatusOverride: "代墊", ignoreMonth: true });
+          showToast(`已顯示「${proj}」所有代墊明細（跨月份）`);
+        });
+      });
+      tbody.querySelectorAll("[data-settle-proj]").forEach(btn => {
+        btn.addEventListener("click", () => settleProjectFromUI(btn.getAttribute("data-settle-proj"), btn));
+      });
+    }
+
+    async function settleProjectFromUI(project, btn) {
+      btn.disabled = true;
+      try {
+        const resp = await fetch("/api/advances/settle", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ project, force: false })
+        });
+        const data = await resp.json();
+        if (data.status === "ok") {
+          showToast(data.message, 5000);
+          await refreshAll();
+          return;
+        }
+        if (data.status === "needs_confirm") {
+          if (data.reason === "unpaid_balance") {
+            const ok = window.confirm(`${data.message}\n\n確定仍要將這 ${data.count} 筆強制改為「已收款」嗎？`);
+            if (!ok) return;
+            const r2 = await fetch("/api/advances/settle", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ project, force: true })
+            });
+            const d2 = await r2.json();
+            showToast(d2.message || "結清完成", 5000);
+            await refreshAll();
+          } else if (data.reason === "surplus") {
+            const recIncome = window.confirm(
+              `${data.message}\n\n按「確定」：結清並將零頭 NT$${data.surplus} 記為「收入/其他」。\n按「取消」：改為詢問是否僅直接結清（不另記零頭收入）。`
+            );
+            let proceed = recIncome;
+            if (!recIncome) {
+              proceed = window.confirm(`僅將「${project}」這 ${data.count} 筆直接結清為「已收款」（不另記零頭收入）？`);
+            }
+            if (!proceed) return;
+            const r2 = await fetch("/api/advances/settle", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ project, force: true, record_surplus_as_income: recIncome })
+            });
+            const d2 = await r2.json();
+            showToast(d2.message || "結清完成", 5000);
+            await refreshAll();
+          }
+          return;
+        }
+        showToast(data.message || "無法結清", 5000);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
     async function loadTransactions(opts = {}) {
       const params = new URLSearchParams();
       if (state.scope) params.set("scope", state.scope);
-      if (state.month) params.set("month", state.month);
+      if (state.month && !opts.ignoreMonth) params.set("month", state.month);
       const cat = opts.categoryOverride ?? document.getElementById("filterCat").value;
       const pay = document.getElementById("filterPay").value;
       const nec = document.getElementById("filterNec").value;
-      const proj = document.getElementById("filterProj").value;
+      const proj = opts.projectOverride ?? document.getElementById("filterProj").value;
       const txType = document.getElementById("filterType").value;
       const q = document.getElementById("filterQ").value.trim();
 
@@ -751,6 +874,7 @@
       if (nec) params.set("necessity", nec);
       if (proj) params.set("project", proj);
       if (txType) params.set("tx_type", txType);
+      if (opts.advanceStatusOverride) params.set("advance_status", opts.advanceStatusOverride);
       if (q) params.set("q", q);
       params.set("limit", "300");
 
@@ -805,7 +929,7 @@
     }
 
     async function refreshAll() {
-      await Promise.all([loadSummary(), loadTransactions()]);
+      await Promise.all([loadSummary(), loadAdvances(), loadTransactions()]);
     }
 
     document.getElementById("scopeSelect").addEventListener("change", async (e) => {
