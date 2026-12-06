@@ -18,6 +18,7 @@ _ALLOWED = (
     "必要日常支出",
     "想吃想買但合理",
     "療癒性支出",
+    "衝動購物（提醒）",
     "N/A",
 )
 
@@ -30,6 +31,14 @@ _SYNONYMS: dict[str, str] = {
     "n/a": "N/A",
     "na": "N/A",
 }
+
+
+def is_allowed_necessity(value: Optional[str], *, allow_na: bool = False) -> bool:
+    """Return whether *value* is an explicit canonical necessity choice."""
+
+    raw = (value or "").strip()
+    allowed = _ALLOWED if allow_na else tuple(item for item in _ALLOWED if item != "N/A")
+    return raw in allowed
 
 
 def normalize_necessity(

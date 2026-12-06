@@ -1,0 +1,861 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>個人財務儀表板 · Bookkeeper</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #131c31;
+      --surface-2: #1b2742;
+      --border: #263554;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --subtle: #64748b;
+      --sky: #38bdf8;
+      --emerald: #10b981;
+      --amber: #fbbf24;
+      --violet: #a78bfa;
+      --rose: #fb7185;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap {
+      max-width: 1400px;
+      margin: 0 auto;
+      padding: 20px 20px 48px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .title-block h1 {
+      margin: 0;
+      font-size: 24px;
+      letter-spacing: 0.3px;
+    }
+    .sync-meta {
+      font-size: 13px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    select, input, button {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 12px;
+      font-size: 14px;
+      outline: none;
+    }
+    select:focus, input:focus { border-color: var(--sky); }
+    button {
+      cursor: pointer;
+      font-weight: 600;
+      transition: background 0.15s, border-color 0.15s, transform 0.05s;
+    }
+    button:hover { background: var(--surface-2); border-color: var(--sky); }
+    button:active { transform: translateY(1px); }
+    button.primary {
+      background: #0284c7;
+      border-color: #38bdf8;
+    }
+    button.primary:hover { background: #0369a1; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 16px 18px;
+    }
+    .kpi-card {
+      position: relative;
+      overflow: hidden;
+    }
+    .kpi-card::before {
+      content: "";
+      position: absolute;
+      left: 0; top: 14px; bottom: 14px;
+      width: 4px;
+      border-radius: 4px;
+      background: var(--accent, var(--sky));
+    }
+    .kpi-label {
+      font-size: 13px;
+      color: var(--muted);
+      padding-left: 10px;
+    }
+    .kpi-val {
+      font-size: 26px;
+      font-weight: 700;
+      margin: 4px 0 2px;
+      padding-left: 10px;
+    }
+    .kpi-sub {
+      font-size: 13px;
+      color: var(--muted);
+      padding-left: 10px;
+    }
+    .up { color: var(--rose); }
+    .down { color: var(--emerald); }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .grid-equal {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .card-head h2 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+    }
+    .pill-group {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 2px;
+    }
+    .pill-group button {
+      border: none;
+      background: transparent;
+      padding: 4px 10px;
+      font-size: 12px;
+      border-radius: 8px;
+      color: var(--muted);
+    }
+    .pill-group button.active {
+      background: var(--surface-2);
+      color: var(--text);
+    }
+    .chart-box {
+      position: relative;
+      height: 290px;
+    }
+    .chart-box.tall { height: 320px; }
+
+    .filters-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+      align-items: center;
+    }
+    .filters-bar input[type="search"] { flex: 1; min-width: 180px; }
+    .table-meta {
+      font-size: 13px;
+      color: var(--muted);
+      margin-left: auto;
+    }
+    .table-wrap {
+      overflow-x: auto;
+      max-height: 520px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+    thead th {
+      position: sticky;
+      top: 0;
+      background: var(--surface-2);
+      color: var(--muted);
+      text-align: left;
+      padding: 10px 12px;
+      font-weight: 600;
+      white-space: nowrap;
+      border-bottom: 1px solid var(--border);
+    }
+    tbody td {
+      padding: 9px 12px;
+      border-bottom: 1px solid rgba(38, 53, 84, 0.55);
+      vertical-align: middle;
+    }
+    tbody tr:hover { background: rgba(56, 189, 248, 0.06); }
+    .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .tag {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      background: var(--surface-2);
+      color: var(--text);
+      white-space: nowrap;
+    }
+    .nec-必要日常支出 { background: rgba(16, 185, 129, 0.18); color: #34d399; }
+    .nec-想吃想買但合理 { background: rgba(56, 189, 248, 0.18); color: #38bdf8; }
+    .nec-療癒性支出 { background: rgba(167, 139, 250, 0.18); color: #c4b5fd; }
+    .nec-衝動購物（提醒） { background: rgba(251, 113, 133, 0.22); color: #fda4af; }
+    .hint { font-size: 12px; color: var(--subtle); }
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      background: var(--surface-2);
+      border: 1px solid var(--sky);
+      color: var(--text);
+      padding: 10px 16px;
+      border-radius: 12px;
+      font-size: 14px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+      display: none;
+      z-index: 100;
+    }
+    @media (max-width: 960px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-2, .grid-equal { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="title-block">
+        <h1 id="pageTitle">個人財務儀表板</h1>
+        <div class="sync-meta" id="syncMeta">載入中…</div>
+      </div>
+      <div class="controls">
+        <select id="scopeSelect" title="帳本視角"></select>
+        <select id="monthSelect" title="選擇月份"></select>
+        <button id="btnSync" class="primary">同步 Notion</button>
+        <button id="btnFullSync" title="完整同步並清理已刪除資料">完整同步</button>
+        <button id="btnDownloadPng">下載報表圖 PNG</button>
+      </div>
+    </header>
+
+    <section class="kpi-grid">
+      <div class="card kpi-card" style="--accent: var(--sky)">
+        <div class="kpi-label">本月總支出</div>
+        <div class="kpi-val" id="kpiExpense">—</div>
+        <div class="kpi-sub" id="kpiMom">—</div>
+      </div>
+      <div class="card kpi-card" style="--accent: var(--emerald)">
+        <div class="kpi-label">本月總收入</div>
+        <div class="kpi-val" id="kpiIncome">—</div>
+        <div class="kpi-sub" id="kpiNet">—</div>
+      </div>
+      <div class="card kpi-card" style="--accent: var(--amber)">
+        <div class="kpi-label">日均支出</div>
+        <div class="kpi-val" id="kpiDaily">—</div>
+        <div class="kpi-sub" id="kpiDays">—</div>
+      </div>
+      <div class="card kpi-card" style="--accent: var(--violet)">
+        <div class="kpi-label">支出筆數</div>
+        <div class="kpi-val" id="kpiCount">—</div>
+        <div class="kpi-sub" id="kpiTotalCount">—</div>
+      </div>
+    </section>
+
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <h2>支出分類排行 <span class="hint">（點擊長條可篩選下方明細）</span></h2>
+          <div class="pill-group">
+            <button id="btnCatL2" class="active">中類</button>
+            <button id="btnCatL1">大類</button>
+          </div>
+        </div>
+        <div class="chart-box tall"><canvas id="catChart"></canvas></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>消費必要性四象限 <span class="hint">（點擊區塊篩選）</span></h2>
+        </div>
+        <div class="chart-box tall"><canvas id="necChart"></canvas></div>
+      </div>
+    </section>
+
+    <section class="grid-equal">
+      <div class="card">
+        <div class="card-head">
+          <h2>近 12 個月支出趨勢 <span class="hint">（點擊月份切換）</span></h2>
+        </div>
+        <div class="chart-box"><canvas id="trendChart"></canvas></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>每日支出分布</h2>
+        </div>
+        <div class="chart-box"><canvas id="dailyChart"></canvas></div>
+      </div>
+    </section>
+
+    <section class="grid-equal">
+      <div class="card">
+        <div class="card-head">
+          <h2>付款方式／信用卡排行</h2>
+        </div>
+        <div class="chart-box"><canvas id="payChart"></canvas></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>專案花費統計</h2>
+        </div>
+        <div class="chart-box"><canvas id="projChart"></canvas></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>交易明細查詢</h2>
+        <button id="btnResetFilters">清除篩選</button>
+      </div>
+      <div class="filters-bar">
+        <input type="search" id="filterQ" placeholder="搜尋品項、分類、對象、備註…" />
+        <select id="filterCat"><option value="">全部分類</option></select>
+        <select id="filterPay"><option value="">全部付款方式</option></select>
+        <select id="filterNec"><option value="">全部必要性</option></select>
+        <select id="filterProj"><option value="">全部專案</option></select>
+        <select id="filterType">
+          <option value="">全部類型</option>
+          <option value="支出">支出</option>
+          <option value="收入">收入</option>
+          <option value="轉帳">轉帳</option>
+          <option value="提款">提款</option>
+        </select>
+        <span class="table-meta" id="tableMeta">—</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>日期</th>
+              <th>品項</th>
+              <th>分類</th>
+              <th>必要性</th>
+              <th>付款方式</th>
+              <th>專案</th>
+              <th>類型</th>
+              <th class="num">金額 (NT$)</th>
+            </tr>
+          </thead>
+          <tbody id="txBody">
+            <tr><td colspan="8" style="text-align:center;color:var(--muted)">載入中…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const PALETTE = ["#38bdf8","#34d399","#fbbf24","#a78bfa","#fb7185","#2dd4bf","#fb923c","#818cf8","#f472b6","#4ade80"];
+    const NEC_COLORS = {
+      "必要日常支出": "#10b981",
+      "想吃想買但合理": "#38bdf8",
+      "療癒性支出": "#a78bfa",
+      "衝動購物（提醒）": "#fb7185",
+      "N/A": "#64748b",
+      "未分類": "#64748b",
+    };
+
+    const state = {
+      scope: "",
+      scopes: [],
+      month: "",
+      catLevel: "l2",
+      summary: null,
+      trend: [],
+      charts: {},
+    };
+
+    const fmtNtd = (v) => "NT$" + Math.round(Number(v || 0)).toLocaleString("zh-TW");
+
+    function showToast(msg, ms = 3000) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(showToast._t);
+      showToast._t = setTimeout(() => { el.style.display = "none"; }, ms);
+    }
+
+    function destroyChart(key) {
+      if (state.charts[key]) {
+        state.charts[key].destroy();
+        delete state.charts[key];
+      }
+    }
+
+    function populateSelect(id, items, placeholder) {
+      const el = document.getElementById(id);
+      const prev = el.value;
+      el.innerHTML = placeholder !== null ? `<option value="">${placeholder}</option>` : "";
+      for (const v of items) {
+        const opt = document.createElement("option");
+        opt.value = v;
+        opt.textContent = v;
+        el.appendChild(opt);
+      }
+      if (prev && items.includes(prev)) el.value = prev;
+    }
+
+    async function loadMeta() {
+      const qs = state.scope ? `?scope=${encodeURIComponent(state.scope)}` : "";
+      const resp = await fetch("/api/meta" + qs);
+      const data = await resp.json();
+      const opts = data.options || {};
+
+      state.scopes = data.scopes || [];
+      if (!state.scope) state.scope = data.active_scope || data.default_scope || "personal";
+      const scopeEl = document.getElementById("scopeSelect");
+      scopeEl.innerHTML = "";
+      for (const sc of state.scopes) {
+        const opt = document.createElement("option");
+        opt.value = sc.id;
+        opt.textContent = sc.label;
+        scopeEl.appendChild(opt);
+      }
+      scopeEl.value = state.scope;
+      const activeScopeObj = state.scopes.find(s => s.id === state.scope);
+      document.getElementById("pageTitle").textContent = `${activeScopeObj ? activeScopeObj.label : "個人財務"}儀表板`;
+
+      const months = opts.months && opts.months.length ? opts.months : [data.default_month];
+      populateSelect("monthSelect", months, null);
+      if (!state.month || !months.includes(state.month)) state.month = data.default_month;
+      document.getElementById("monthSelect").value = state.month;
+
+      populateSelect("filterCat", opts.categories_l1 || [], "全部分類 (大類)");
+      populateSelect("filterPay", opts.payments || [], "全部付款方式");
+      populateSelect("filterNec", opts.necessities || [], "全部必要性");
+      populateSelect("filterProj", opts.projects || [], "全部專案");
+
+      const syncText = data.last_sync_at
+        ? `上次同步：${data.last_sync_at.slice(0, 19).replace("T", " ")}`
+        : "尚未同步 Notion，請點擊右側「同步 Notion」";
+      document.getElementById("syncMeta").textContent = syncText;
+    }
+
+    async function loadSummary() {
+      const resp = await fetch(`/api/summary?scope=${encodeURIComponent(state.scope)}&month=${encodeURIComponent(state.month)}&trend_months=12`);
+      const data = await resp.json();
+      state.summary = data.summary;
+      state.trend = data.trend || [];
+      renderKpis();
+      renderCatChart();
+      renderNecChart();
+      renderTrendChart();
+      renderDailyChart();
+      renderPayChart();
+      renderProjChart();
+    }
+
+    function renderKpis() {
+      const s = state.summary;
+      document.getElementById("kpiExpense").textContent = fmtNtd(s.total_expense);
+      const momEl = document.getElementById("kpiMom");
+      if (s.mom_pct === null || s.mom_pct === undefined) {
+        momEl.textContent = "無上期比較資料";
+        momEl.className = "kpi-sub";
+      } else if (s.mom_pct > 0) {
+        momEl.textContent = `▲ +${s.mom_pct}% vs 上月 (${fmtNtd(s.prev_expense)})`;
+        momEl.className = "kpi-sub up";
+      } else {
+        momEl.textContent = `▼ ${s.mom_pct}% vs 上月 (${fmtNtd(s.prev_expense)})`;
+        momEl.className = "kpi-sub down";
+      }
+      document.getElementById("kpiIncome").textContent = fmtNtd(s.total_income);
+      const netEl = document.getElementById("kpiNet");
+      netEl.textContent = `淨結餘：${fmtNtd(s.net)}`;
+      netEl.className = "kpi-sub " + (s.net >= 0 ? "down" : "up");
+
+      document.getElementById("kpiDaily").textContent = fmtNtd(s.daily_avg);
+      document.getElementById("kpiDays").textContent = `累計 ${s.elapsed_days} 天 (${s.start_date} ~ ${s.end_date})`;
+
+      document.getElementById("kpiCount").textContent = `${s.expense_count} 筆`;
+      document.getElementById("kpiTotalCount").textContent = `含現金流共 ${s.total_count} 筆`;
+    }
+
+    function renderCatChart() {
+      destroyChart("cat");
+      const raw = state.catLevel === "l1" ? state.summary.by_category_l1 : state.summary.by_category_l2;
+      const rows = (raw || []).filter(r => r.amount > 0).slice(0, 10);
+      const ctx = document.getElementById("catChart");
+      state.charts.cat = new Chart(ctx, {
+        type: "bar",
+        data: {
+          labels: rows.map(r => r.name),
+          datasets: [{
+            data: rows.map(r => r.amount),
+            backgroundColor: rows.map((_, i) => PALETTE[i % PALETTE.length]),
+            borderRadius: 6,
+          }]
+        },
+        options: {
+          indexAxis: "y",
+          responsive: true,
+          maintainAspectRatio: false,
+          onClick: (_, els) => {
+            if (!els.length) return;
+            const label = rows[els[0].index].name;
+            document.getElementById("filterQ").value = "";
+            loadTransactions({ categoryOverride: label });
+            showToast(`已篩選分類：${label}`);
+          },
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              callbacks: {
+                label: (c) => {
+                  const r = rows[c.dataIndex];
+                  return ` ${fmtNtd(r.amount)} (${r.pct}%, ${r.count} 筆)`;
+                }
+              }
+            }
+          },
+          scales: {
+            x: { grid: { color: "#1e293b" }, ticks: { color: "#94a3b8" } },
+            y: { grid: { display: false }, ticks: { color: "#f8fafc" } }
+          }
+        }
+      });
+    }
+
+    function renderNecChart() {
+      destroyChart("nec");
+      const rows = (state.summary.by_necessity || []).filter(r => r.amount > 0);
+      const ctx = document.getElementById("necChart");
+      state.charts.nec = new Chart(ctx, {
+        type: "doughnut",
+        data: {
+          labels: rows.map(r => `${r.name} (${r.pct}%)`),
+          datasets: [{
+            data: rows.map(r => r.amount),
+            backgroundColor: rows.map(r => NEC_COLORS[r.name] || "#64748b"),
+            borderColor: "#131c31",
+            borderWidth: 3,
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          cutout: "60%",
+          onClick: (_, els) => {
+            if (!els.length) return;
+            const nec = rows[els[0].index].name;
+            document.getElementById("filterNec").value = nec;
+            loadTransactions();
+            showToast(`已篩選必要性：${nec}`);
+          },
+          plugins: {
+            legend: { position: "bottom", labels: { color: "#e2e8f0", padding: 14 } },
+            tooltip: {
+              callbacks: {
+                label: (c) => {
+                  const r = rows[c.dataIndex];
+                  return ` ${r.name}: ${fmtNtd(r.amount)} (${r.pct}%)`;
+                }
+              }
+            }
+          }
+        }
+      });
+    }
+
+    function renderTrendChart() {
+      destroyChart("trend");
+      const rows = state.trend;
+      const ctx = document.getElementById("trendChart");
+      state.charts.trend = new Chart(ctx, {
+        type: "bar",
+        data: {
+          labels: rows.map(r => r.year_month),
+          datasets: [{
+            label: "月支出",
+            data: rows.map(r => r.expense),
+            backgroundColor: rows.map(r => r.year_month === state.month ? "#38bdf8" : "#334155"),
+            borderRadius: 6,
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          onClick: (_, els) => {
+            if (!els.length) return;
+            const ym = rows[els[0].index].year_month;
+            state.month = ym;
+            document.getElementById("monthSelect").value = ym;
+            refreshAll();
+          },
+          plugins: {
+            legend: { display: false },
+            tooltip: { callbacks: { label: (c) => ` ${fmtNtd(c.raw)}` } }
+          },
+          scales: {
+            x: { grid: { display: false }, ticks: { color: "#94a3b8" } },
+            y: { grid: { color: "#1e293b" }, ticks: { color: "#94a3b8" } }
+          }
+        }
+      });
+    }
+
+    function renderDailyChart() {
+      destroyChart("daily");
+      const rows = state.summary.daily_series || [];
+      const ctx = document.getElementById("dailyChart");
+      state.charts.daily = new Chart(ctx, {
+        type: "bar",
+        data: {
+          labels: rows.map(r => r.date.slice(5)),
+          datasets: [{
+            label: "當日支出",
+            data: rows.map(r => r.amount),
+            backgroundColor: "#2dd4bf",
+            borderRadius: 5,
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {
+            legend: { display: false },
+            tooltip: { callbacks: { label: (c) => ` ${fmtNtd(c.raw)} (${rows[c.dataIndex].count} 筆)` } }
+          },
+          scales: {
+            x: { grid: { display: false }, ticks: { color: "#94a3b8" } },
+            y: { grid: { color: "#1e293b" }, ticks: { color: "#94a3b8" } }
+          }
+        }
+      });
+    }
+
+    function renderPayChart() {
+      destroyChart("pay");
+      const rows = (state.summary.by_payment || []).filter(r => r.amount > 0).slice(0, 8);
+      const ctx = document.getElementById("payChart");
+      state.charts.pay = new Chart(ctx, {
+        type: "bar",
+        data: {
+          labels: rows.map(r => r.name),
+          datasets: [{
+            data: rows.map(r => r.amount),
+            backgroundColor: "#fbbf24",
+            borderRadius: 6,
+          }]
+        },
+        options: {
+          indexAxis: "y",
+          responsive: true,
+          maintainAspectRatio: false,
+          onClick: (_, els) => {
+            if (!els.length) return;
+            const pay = rows[els[0].index].name;
+            document.getElementById("filterPay").value = pay;
+            loadTransactions();
+            showToast(`已篩選付款方式：${pay}`);
+          },
+          plugins: {
+            legend: { display: false },
+            tooltip: { callbacks: { label: (c) => ` ${fmtNtd(c.raw)} (${rows[c.dataIndex].pct}%)` } }
+          },
+          scales: {
+            x: { grid: { color: "#1e293b" }, ticks: { color: "#94a3b8" } },
+            y: { grid: { display: false }, ticks: { color: "#f8fafc" } }
+          }
+        }
+      });
+    }
+
+    function renderProjChart() {
+      destroyChart("proj");
+      const rows = (state.summary.by_project || []).filter(r => r.amount > 0).slice(0, 8);
+      const ctx = document.getElementById("projChart");
+      state.charts.proj = new Chart(ctx, {
+        type: "bar",
+        data: {
+          labels: rows.map(r => r.name),
+          datasets: [{
+            data: rows.map(r => r.amount),
+            backgroundColor: "#a78bfa",
+            borderRadius: 6,
+          }]
+        },
+        options: {
+          indexAxis: "y",
+          responsive: true,
+          maintainAspectRatio: false,
+          onClick: (_, els) => {
+            if (!els.length) return;
+            const proj = rows[els[0].index].name;
+            document.getElementById("filterProj").value = proj;
+            loadTransactions();
+            showToast(`已篩選專案：${proj}`);
+          },
+          plugins: {
+            legend: { display: false },
+            tooltip: { callbacks: { label: (c) => ` ${fmtNtd(c.raw)} (${rows[c.dataIndex].pct}%)` } }
+          },
+          scales: {
+            x: { grid: { color: "#1e293b" }, ticks: { color: "#94a3b8" } },
+            y: { grid: { display: false }, ticks: { color: "#f8fafc" } }
+          }
+        }
+      });
+    }
+
+    async function loadTransactions(opts = {}) {
+      const params = new URLSearchParams();
+      if (state.scope) params.set("scope", state.scope);
+      if (state.month) params.set("month", state.month);
+      const cat = opts.categoryOverride ?? document.getElementById("filterCat").value;
+      const pay = document.getElementById("filterPay").value;
+      const nec = document.getElementById("filterNec").value;
+      const proj = document.getElementById("filterProj").value;
+      const txType = document.getElementById("filterType").value;
+      const q = document.getElementById("filterQ").value.trim();
+
+      if (cat) params.set("category", cat);
+      if (pay) params.set("payment", pay);
+      if (nec) params.set("necessity", nec);
+      if (proj) params.set("project", proj);
+      if (txType) params.set("tx_type", txType);
+      if (q) params.set("q", q);
+      params.set("limit", "300");
+
+      const resp = await fetch("/api/transactions?" + params.toString());
+      const data = await resp.json();
+      const res = data.result || { items: [], total_count: 0, total_twd: 0 };
+      document.getElementById("tableMeta").textContent =
+        `顯示 ${res.items.length} / ${res.total_count} 筆 · 小計 ${fmtNtd(res.total_twd)}`;
+
+      const tbody = document.getElementById("txBody");
+      if (!res.items.length) {
+        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--muted)">無符合條件的交易紀錄</td></tr>`;
+        return;
+      }
+      const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+      tbody.innerHTML = res.items.map(r => `
+        <tr>
+          <td style="white-space:nowrap">${esc(r.date)}</td>
+          <td><strong>${esc(r.item)}</strong>${r.detail ? `<div class="hint">${esc(r.detail)}</div>` : ""}</td>
+          <td><span class="tag">${esc(r.category)}</span></td>
+          <td><span class="tag nec-${esc(r.necessity)}">${esc(r.necessity)}</span></td>
+          <td>${esc(r.payment_method)}</td>
+          <td>${esc(r.project)}</td>
+          <td>${esc(r.tx_type)}</td>
+          <td class="num"><strong>${fmtNtd(r.twd_amount)}</strong>${r.currency !== "TWD" ? `<div class="hint">${esc(r.original_amount)} ${esc(r.currency)}</div>` : ""}</td>
+        </tr>
+      `).join("");
+    }
+
+    async function runSync(full) {
+      const btn = document.getElementById(full ? "btnFullSync" : "btnSync");
+      btn.disabled = true;
+      showToast(full ? "正在從 Notion 完整同步，請稍候…" : "正在增量同步 Notion…", 15000);
+      try {
+        const resp = await fetch("/api/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ full })
+        });
+        const data = await resp.json();
+        if (data.status === "ok") {
+          const r = data.result;
+          showToast(`同步完成（${r.mode}）：更新 ${r.upserted} 筆，有效共 ${r.total_active} 筆`, 4500);
+          await loadMeta();
+          await refreshAll();
+        } else {
+          showToast("同步失敗：" + (data.error || "unknown"), 6000);
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function refreshAll() {
+      await Promise.all([loadSummary(), loadTransactions()]);
+    }
+
+    document.getElementById("scopeSelect").addEventListener("change", async (e) => {
+      state.scope = e.target.value;
+      for (const id of ["filterCat", "filterPay", "filterNec", "filterProj", "filterType", "filterQ"]) {
+        document.getElementById(id).value = "";
+      }
+      await loadMeta();
+      await refreshAll();
+    });
+    document.getElementById("monthSelect").addEventListener("change", (e) => {
+      state.month = e.target.value;
+      refreshAll();
+    });
+    document.getElementById("btnCatL2").addEventListener("click", () => {
+      state.catLevel = "l2";
+      document.getElementById("btnCatL2").classList.add("active");
+      document.getElementById("btnCatL1").classList.remove("active");
+      renderCatChart();
+    });
+    document.getElementById("btnCatL1").addEventListener("click", () => {
+      state.catLevel = "l1";
+      document.getElementById("btnCatL1").classList.add("active");
+      document.getElementById("btnCatL2").classList.remove("active");
+      renderCatChart();
+    });
+    document.getElementById("btnSync").addEventListener("click", () => runSync(false));
+    document.getElementById("btnFullSync").addEventListener("click", () => runSync(true));
+    document.getElementById("btnDownloadPng").addEventListener("click", () => {
+      window.open(`/api/chart.png?scope=${encodeURIComponent(state.scope)}&month=${encodeURIComponent(state.month)}`, "_blank");
+    });
+    for (const id of ["filterCat", "filterPay", "filterNec", "filterProj", "filterType"]) {
+      document.getElementById(id).addEventListener("change", () => loadTransactions());
+    }
+    let searchTimer;
+    document.getElementById("filterQ").addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => loadTransactions(), 200);
+    });
+    document.getElementById("btnResetFilters").addEventListener("click", () => {
+      for (const id of ["filterCat", "filterPay", "filterNec", "filterProj", "filterType", "filterQ"]) {
+        document.getElementById(id).value = "";
+      }
+      loadTransactions();
+    });
+
+    (async () => {
+      await loadMeta();
+      await refreshAll();
+    })();
+  </script>
+</body>
+</html>

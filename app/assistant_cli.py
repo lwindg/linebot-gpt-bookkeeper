@@ -20,8 +20,10 @@ import json
 import re
 import sys
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import yaml
 
@@ -32,6 +34,7 @@ from app.services.webhook_sender import send_multiple_webhooks, send_to_webhook
 from app.services.kv_store import KVStore
 from app.services.notion_service import NotionService
 from app.services.lock_service import LockService
+from app.services.exchange_rate import ExchangeRateService
 from app.services.statement_image_handler import (
     StatementVisionError,
     TaishinStatementLine,
@@ -52,6 +55,8 @@ from app.services.reconcile_statement import reconcile_statement, format_reconci
 from app.services.reconcile_statement import _notion_query, _notion_get_page, _notion_patch_page
 from app.shared.credit_card_config import get_bank_config
 from app.shared.category_resolver import resolve_category_input
+from app.shared.necessity_resolver import is_allowed_necessity, normalize_necessity
+from app.shared.payment_resolver import normalize_payment_method, _get_canonical_methods
 from app.config import NOTION_CC_STATEMENT_LINES_DB_ID, NOTION_DATABASE_ID
 
 
@@ -131,6 +136,8 @@ def _is_needs_llm_entry(entry: BookkeepingEntry) -> bool:
     if entry.分類 in _NEEDS_LLM_CATEGORIES:
         # Income may be fixed to 收入/其他, but keep the rule generic.
         return True
+    if entry.交易類型 == "支出" and not is_allowed_necessity(entry.必要性):
+        return True
     return False
 
 
@@ -161,6 +168,12 @@ def cmd_bk(args: argparse.Namespace) -> int:
     # Deterministic category fill for --no-llm mode (keyword rules from YAML)
     if bool(args.no_llm):
         _apply_deterministic_keyword_categories(entries, text=text)
+        # The deterministic parser cannot infer a user's spending intent.
+        # Leave expense necessity unresolved so the OpenClaw model must make
+        # an explicit choice instead of silently writing the old default.
+        for entry in entries:
+            if entry.交易類型 == "支出":
+                entry.必要性 = None
 
     # If any entry lacks a resolved category, ask OpenClaw to fill it.
     if any(_is_needs_llm_entry(e) for e in entries):
@@ -225,6 +238,8 @@ def cmd_bk(args: argparse.Namespace) -> int:
             {"transaction_ids": transaction_ids},
             ttl=1800,
         )
+    if ok:
+        _best_effort_sync_local_cache(entries)
 
     _print_json(
         {
@@ -234,10 +249,16 @@ def cmd_bk(args: argparse.Namespace) -> int:
                 "transaction_ids": transaction_ids,
                 "entries": [
                     {
+                        "日期": e.日期,
                         "品項": e.品項,
+                        "原幣別": e.原幣別,
                         "金額": e.原幣金額,
+                        "匯率": e.匯率,
+                        "付款方式": e.付款方式,
                         "分類": e.分類,
+                        "必要性": e.必要性,
                         "專案": e.專案,
+                        "交易類型": e.交易類型,
                         "交易ID": e.交易ID,
                     }
                     for e in entries
@@ -260,12 +281,60 @@ def _draft_to_entries(draft: dict[str, Any]) -> list[BookkeepingEntry]:
     return out
 
 
+def _read_json_arg(raw_arg: str | None, *, use_stdin: bool = False) -> Any:
+    if use_stdin or (raw_arg is not None and raw_arg.strip() == "-"):
+        raw = sys.stdin.read()
+    else:
+        raw = raw_arg or ""
+    return json.loads(raw)
+
+
+def _normalize_date_str(value: Any, *, today_str: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return today_str
+    # Accept YYYY-MM-DD or YYYY/MM/DD
+    m = re.fullmatch(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})", raw)
+    if not m:
+        raise ValueError(f"invalid date format (expected YYYY-MM-DD): {raw}")
+    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    dt = datetime(year, month, day)
+    return dt.strftime("%Y-%m-%d")
+
+
+def _normalize_time_str(value: Any) -> str | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", raw)
+    if not m:
+        raise ValueError(f"invalid time format (expected HH:MM or HH:MM:SS): {raw}")
+    hour, minute, second = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+        raise ValueError(f"time out of range: {raw}")
+    return f"{hour:02d}:{minute:02d}:{second:02d}"
+
+
+_ALLOWED_TX_TYPES = {"支出", "收入", "轉帳", "提款"}
+_ALLOWED_ADVANCE_STATUS = {"無", "代墊", "需支付", "不索取"}
+
+
+def _best_effort_sync_local_cache(entries: list[BookkeepingEntry]) -> None:
+    """If local SQLite analytics cache exists, upsert newly written entries."""
+    try:
+        from app.services.local_ledger import upsert_bookkeeping_entries_if_exists
+
+        upsert_bookkeeping_entries_if_exists(entries)
+    except Exception:
+        pass
+
+
 def cmd_apply(args: argparse.Namespace) -> int:
     user_id = args.user_id
     dry_run = bool(args.dry_run)
 
     try:
-        draft = json.loads(args.draft_json)
+        draft = _read_json_arg(args.draft_json, use_stdin=bool(getattr(args, "draft_stdin", False)))
     except Exception as e:
         _print_json({"status": "error", "error": {"message": f"invalid draft_json: {e}", "reason": "bad_json"}})
         return 1
@@ -295,6 +364,20 @@ def cmd_apply(args: argparse.Namespace) -> int:
             )
             return 1
 
+        if e.交易類型 == "支出":
+            if not is_allowed_necessity(e.必要性):
+                _print_json(
+                    {
+                        "status": "error",
+                        "error": {
+                            "message": "missing or invalid necessity",
+                            "reason": "invalid_necessity",
+                        },
+                    }
+                )
+                return 1
+            e.必要性 = normalize_necessity(e.必要性, tx_type="支出")
+
     if dry_run:
         transaction_ids = [e.交易ID for e in entries if e.交易ID]
         _print_json(
@@ -323,6 +406,8 @@ def cmd_apply(args: argparse.Namespace) -> int:
             {"transaction_ids": transaction_ids},
             ttl=1800,
         )
+    if ok:
+        _best_effort_sync_local_cache(entries)
 
     _print_json(
         {
@@ -332,10 +417,16 @@ def cmd_apply(args: argparse.Namespace) -> int:
                 "transaction_ids": transaction_ids,
                 "entries": [
                     {
+                        "日期": e.日期,
                         "品項": e.品項,
+                        "原幣別": e.原幣別,
                         "金額": e.原幣金額,
+                        "匯率": e.匯率,
+                        "付款方式": e.付款方式,
                         "分類": e.分類,
+                        "必要性": e.必要性,
                         "專案": e.專案,
+                        "交易類型": e.交易類型,
                         "交易ID": e.交易ID,
                     }
                     for e in entries
@@ -344,6 +435,339 @@ def cmd_apply(args: argparse.Namespace) -> int:
         }
     )
     return 0 if ok else 1
+
+
+def _build_entries_for_ingest(
+    payload: Any,
+    *,
+    user_id: str,
+    now: datetime | None = None,
+) -> list[BookkeepingEntry]:
+    if isinstance(payload, list):
+        raw_entries = payload
+    elif isinstance(payload, dict):
+        raw_entries = payload.get("entries")
+        if raw_entries is None and "品項" in payload:
+            raw_entries = [payload]
+    else:
+        raise ValueError("entries payload must be a JSON array or an object with 'entries'")
+
+    if not isinstance(raw_entries, list) or not raw_entries:
+        raise ValueError("empty entries")
+
+    tz = ZoneInfo("Asia/Taipei")
+    current_dt = now or datetime.now(tz)
+    today_str = current_dt.strftime("%Y-%m-%d")
+
+    lock_service = LockService(user_id) if user_id else None
+    project_lock = lock_service.get_project_lock() if lock_service else None
+    payment_lock = lock_service.get_payment_lock() if lock_service else None
+    currency_lock = lock_service.get_currency_lock() if lock_service else None
+
+    canonical_methods = set(_get_canonical_methods())
+    ex_service = ExchangeRateService(KVStore())
+
+    entries: list[BookkeepingEntry] = []
+    for idx, raw in enumerate(raw_entries, start=1):
+        if not isinstance(raw, dict):
+            raise ValueError(f"entry[{idx}] must be an object")
+
+        item_name = str(raw.get("品項") or raw.get("item") or "").strip()
+        if not item_name:
+            raise ValueError(f"entry[{idx}] missing 品項")
+
+        raw_amount = raw.get("原幣金額")
+        if raw_amount is None:
+            raw_amount = raw.get("金額")
+        if raw_amount is None:
+            raise ValueError(f"entry[{idx}] missing 原幣金額")
+        try:
+            amount = float(raw_amount)
+        except Exception as exc:
+            raise ValueError(f"entry[{idx}] invalid 原幣金額: {raw_amount}") from exc
+        if amount == 0:
+            raise ValueError(f"entry[{idx}] 原幣金額 cannot be 0")
+
+        explicit_date = bool(str(raw.get("日期") or "").strip())
+        date_str = _normalize_date_str(raw.get("日期"), today_str=today_str)
+        time_str = _normalize_time_str(raw.get("時間"))
+
+        tx_type = str(raw.get("交易類型") or "支出").strip() or "支出"
+        if tx_type not in _ALLOWED_TX_TYPES:
+            raise ValueError(f"entry[{idx}] invalid 交易類型: {tx_type}")
+        is_cashflow = tx_type in ("轉帳", "提款")
+
+        raw_currency = str(raw.get("原幣別") or raw.get("幣別") or "").strip()
+        if not raw_currency:
+            currency = currency_lock if (not is_cashflow and currency_lock) else "TWD"
+        else:
+            norm_cur = ex_service.normalize_currency(raw_currency)
+            currency = norm_cur or raw_currency.upper()
+        if currency not in ex_service.SUPPORTED_CURRENCIES:
+            raise ValueError(f"entry[{idx}] unsupported currency: {currency}")
+
+        raw_fx = raw.get("匯率")
+        if currency == "TWD":
+            fx_rate = 1.0
+        elif raw_fx is not None and str(raw_fx).strip() != "":
+            fx_rate = float(raw_fx)
+            if fx_rate <= 0:
+                raise ValueError(f"entry[{idx}] invalid 匯率: {raw_fx}")
+        else:
+            fetched = ex_service.get_rate(currency)
+            if fetched is None:
+                raise ValueError(f"entry[{idx}] exchange rate unavailable for {currency}")
+            fx_rate = float(fetched)
+
+        raw_cat = str(raw.get("分類") or "").strip()
+        if not raw_cat or raw_cat in _NEEDS_LLM_CATEGORIES:
+            raise ValueError(f"entry[{idx}] missing 分類")
+        category = resolve_category_input(raw_cat, original_category=None)
+
+        raw_payment = str(raw.get("付款方式") or "").strip()
+        if not raw_payment or raw_payment.upper() == "N/A":
+            payment = payment_lock if (not is_cashflow and payment_lock) else "N/A"
+        else:
+            payment = normalize_payment_method(raw_payment)
+            if canonical_methods and payment not in canonical_methods:
+                raise ValueError(
+                    f"entry[{idx}] invalid 付款方式: {raw_payment} (allowed: {', '.join(sorted(canonical_methods))})"
+                )
+
+        raw_project = str(raw.get("專案") or "").strip()
+        if not raw_project:
+            project = project_lock or "日常"
+        else:
+            project = raw_project
+
+        advance_status = str(raw.get("代墊狀態") or "無").strip() or "無"
+        if advance_status not in _ALLOWED_ADVANCE_STATUS:
+            raise ValueError(f"entry[{idx}] invalid 代墊狀態: {advance_status}")
+
+        counterparty = str(raw.get("收款支付對象") or raw.get("收款／支付對象") or raw.get("對象") or "").strip()
+
+        raw_necessity = raw.get("必要性")
+        if tx_type == "支出":
+            if not is_allowed_necessity(raw_necessity):
+                raise ValueError(
+                    f"entry[{idx}] missing or invalid 必要性 (must be one of: 必要日常支出, 想吃想買但合理, 療癒性支出, 衝動購物（提醒）)"
+                )
+            necessity = normalize_necessity(raw_necessity, tx_type="支出")
+        else:
+            necessity = normalize_necessity(raw_necessity, tx_type=tx_type, is_cashflow=is_cashflow)
+
+        entry = BookkeepingEntry(
+            intent="bookkeeping",
+            日期=date_str,
+            時間=time_str,
+            品項=item_name,
+            原幣別=currency,
+            原幣金額=amount,
+            匯率=fx_rate,
+            付款方式=payment,
+            交易ID=str(raw.get("交易ID") or "").strip(),
+            明細說明=str(raw.get("明細說明") or "").strip(),
+            分類=category,
+            交易類型=tx_type,
+            專案=project,
+            必要性=necessity,
+            代墊狀態=advance_status,
+            收款支付對象=counterparty,
+            附註=str(raw.get("附註") or "").strip(),
+        )
+        # Preserve explicit_date flag temporarily for batch ID generation.
+        setattr(entry, "_explicit_date", explicit_date)
+        entries.append(entry)
+
+    # Assign transaction IDs for any entries that did not explicitly specify one.
+    missing_id_entries = [e for e in entries if not e.交易ID]
+    if missing_id_entries:
+        first = missing_id_entries[0]
+        use_current_time = not bool(getattr(first, "_explicit_date", False))
+        batch_id = build_batch_id(
+            first.日期,
+            first.時間,
+            item=first.品項,
+            use_current_time=use_current_time,
+        )
+        assign_transaction_ids(missing_id_entries, batch_id)
+
+    for e in entries:
+        if hasattr(e, "_explicit_date"):
+            delattr(e, "_explicit_date")
+
+    return entries
+
+
+def cmd_ingest(args: argparse.Namespace) -> int:
+    """Single-step structured bookkeeping write for natural-language LLM extraction."""
+    user_id = args.user_id
+    dry_run = bool(args.dry_run)
+
+    try:
+        payload = _read_json_arg(
+            getattr(args, "entries_json", None),
+            use_stdin=bool(getattr(args, "entries_stdin", False)),
+        )
+    except Exception as e:
+        _print_json({"status": "error", "error": {"message": f"invalid entries json: {e}", "reason": "bad_json"}})
+        return 1
+
+    try:
+        entries = _build_entries_for_ingest(payload, user_id=user_id)
+    except ValueError as e:
+        _print_json({"status": "error", "error": {"message": str(e), "reason": "validation_error"}})
+        return 1
+    except Exception as e:
+        _print_json({"status": "error", "error": {"message": str(e), "reason": "unexpected"}})
+        return 1
+
+    if dry_run:
+        transaction_ids = [e.交易ID for e in entries if e.交易ID]
+        _print_json(
+            {
+                "status": "dry_run",
+                "result": {
+                    "count": len(entries),
+                    "transaction_ids": transaction_ids,
+                    "entries": [_entry_to_dict(e) for e in entries],
+                },
+            }
+        )
+        return 0
+
+    ok = True
+    if len(entries) == 1:
+        ok = send_to_webhook(entries[0], user_id=user_id)
+    else:
+        _success, failure = send_multiple_webhooks(entries, user_id=user_id)
+        ok = failure == 0
+
+    transaction_ids = [e.交易ID for e in entries if e.交易ID]
+    if ok and user_id and transaction_ids:
+        KVStore().set(
+            _ASSISTANT_LAST_CREATED_KEY.format(user_id=user_id),
+            {"transaction_ids": transaction_ids},
+            ttl=1800,
+        )
+    if ok:
+        _best_effort_sync_local_cache(entries)
+
+    _print_json(
+        {
+            "status": "created" if ok else "failed",
+            "result": {
+                "count": len(entries),
+                "transaction_ids": transaction_ids,
+                "entries": [
+                    {
+                        "日期": e.日期,
+                        "品項": e.品項,
+                        "原幣別": e.原幣別,
+                        "金額": e.原幣金額,
+                        "匯率": e.匯率,
+                        "付款方式": e.付款方式,
+                        "分類": e.分類,
+                        "必要性": e.必要性,
+                        "專案": e.專案,
+                        "交易類型": e.交易類型,
+                        "交易ID": e.交易ID,
+                    }
+                    for e in entries
+                ],
+            },
+        }
+    )
+    return 0 if ok else 1
+
+
+def _lock_snapshot(lock_service: LockService) -> dict[str, Any]:
+    return {
+        "payment": lock_service.get_payment_lock(),
+        "project": lock_service.get_project_lock(),
+        "currency": lock_service.get_currency_lock(),
+        "reconcile": lock_service.get_reconcile_lock(),
+    }
+
+
+def cmd_lock_status(args: argparse.Namespace) -> int:
+    lock_service = LockService(args.user_id)
+    _print_json({"status": "ok", "result": _lock_snapshot(lock_service)})
+    return 0
+
+
+def cmd_lock_set(args: argparse.Namespace) -> int:
+    lock_service = LockService(args.user_id)
+    updated: list[str] = []
+
+    if args.payment:
+        norm_pay = normalize_payment_method(args.payment)
+        canonical = set(_get_canonical_methods())
+        if canonical and norm_pay not in canonical:
+            _print_json(
+                {
+                    "status": "error",
+                    "error": {
+                        "message": f"invalid payment method: {args.payment}",
+                        "reason": "invalid_payment_method",
+                        "allowed": sorted(canonical),
+                    },
+                }
+            )
+            return 1
+        lock_service.set_payment_lock(norm_pay)
+        updated.append("payment")
+
+    if args.project:
+        resolved, err = lock_service.resolve_project_name(args.project)
+        if not resolved:
+            _print_json(
+                {
+                    "status": "error",
+                    "error": {"message": err or f"invalid project: {args.project}", "reason": "invalid_project"},
+                }
+            )
+            return 1
+        lock_service.set_project_lock(resolved)
+        updated.append("project")
+
+    if args.currency:
+        lock_service.set_currency_lock(args.currency)
+        updated.append("currency")
+
+    if not updated:
+        _print_json(
+            {
+                "status": "error",
+                "error": {"message": "specify at least one of --payment, --project, --currency", "reason": "invalid_input"},
+            }
+        )
+        return 1
+
+    _print_json({"status": "ok", "updated": updated, "result": _lock_snapshot(lock_service)})
+    return 0
+
+
+def cmd_lock_clear(args: argparse.Namespace) -> int:
+    lock_service = LockService(args.user_id)
+    cleared: list[str] = []
+
+    if args.all or (not args.payment and not args.project and not args.currency):
+        lock_service.remove_all_locks()
+        cleared = ["payment", "project", "currency", "reconcile"]
+    else:
+        if args.payment:
+            lock_service.remove_payment_lock()
+            cleared.append("payment")
+        if args.project:
+            lock_service.remove_project_lock()
+            cleared.append("project")
+        if args.currency:
+            lock_service.remove_currency_lock()
+            cleared.append("currency")
+
+    _print_json({"status": "ok", "cleared": cleared, "result": _lock_snapshot(lock_service)})
+    return 0
 
 
 def cmd_undo(args: argparse.Namespace) -> int:
@@ -373,6 +797,13 @@ def cmd_undo(args: argparse.Namespace) -> int:
         kv.set(_ASSISTANT_LAST_CREATED_KEY.format(user_id=user_id), {"transaction_ids": []}, ttl=60)
     except Exception:
         pass
+    if archived:
+        try:
+            from app.services.local_ledger import delete_by_transaction_ids_if_exists
+
+            delete_by_transaction_ids_if_exists(archived)
+        except Exception:
+            pass
 
     _print_json({"status": "ok" if not failed else "partial", "result": {"archived": archived, "failed": failed}})
     return 0 if not failed else 1
@@ -1216,9 +1647,39 @@ def build_parser() -> argparse.ArgumentParser:
 
     apply = sub.add_parser("apply", help="Apply OpenClaw-inferred fields and write to Notion")
     apply.add_argument("--user-id", required=True)
-    apply.add_argument("--draft-json", required=True)
+    apply.add_argument("--draft-json", required=False, help="Draft JSON string (or '-' to read from stdin)")
+    apply.add_argument("--draft-stdin", action="store_true", help="Read draft JSON from stdin")
     apply.add_argument("--dry-run", action="store_true", help="Do not write to Notion/webhook")
     apply.set_defaults(func=cmd_apply)
+
+    ingest = sub.add_parser("ingest", help="Single-step structured bookkeeping write (LLM-extracted JSON -> validate -> Notion)")
+    ingest.add_argument("--user-id", required=True)
+    ingest.add_argument("--entries-json", required=False, help="Entries JSON string (or '-' to read from stdin)")
+    ingest.add_argument("--entries-stdin", action="store_true", help="Read entries JSON from stdin")
+    ingest.add_argument("--dry-run", action="store_true", help="Validate and normalize without writing to Notion")
+    ingest.set_defaults(func=cmd_ingest)
+
+    lock = sub.add_parser("lock", help="Manage per-user session locks (payment/project/currency)")
+    lock_sub = lock.add_subparsers(dest="lock_command", required=True)
+
+    lock_status = lock_sub.add_parser("status", help="Show current session locks")
+    lock_status.add_argument("--user-id", required=True)
+    lock_status.set_defaults(func=cmd_lock_status)
+
+    lock_set = lock_sub.add_parser("set", help="Set payment/project/currency lock")
+    lock_set.add_argument("--user-id", required=True)
+    lock_set.add_argument("--payment", required=False)
+    lock_set.add_argument("--project", required=False)
+    lock_set.add_argument("--currency", required=False)
+    lock_set.set_defaults(func=cmd_lock_set)
+
+    lock_clear = lock_sub.add_parser("clear", help="Clear one or all session locks")
+    lock_clear.add_argument("--user-id", required=True)
+    lock_clear.add_argument("--payment", action="store_true")
+    lock_clear.add_argument("--project", action="store_true")
+    lock_clear.add_argument("--currency", action="store_true")
+    lock_clear.add_argument("--all", action="store_true")
+    lock_clear.set_defaults(func=cmd_lock_clear)
 
     undo = sub.add_parser("undo", help="Archive the last created entries for this user")
     undo.add_argument("--user-id", required=True)

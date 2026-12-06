@@ -26,6 +26,13 @@ aliases:
   # 合庫（原 合庫轉帳，避免與現金流轉帳混淆）
   # ==========================================================================
   合庫: 合庫
+  "合庫-社團": 合庫-社團
+  社團帳戶: 合庫-社團
+  社團合庫: 合庫-社團
+  公司社團: 合庫-社團
+  "合庫-家人": 合庫-家人
+  家人合庫: 合庫-家人
+  家人帳戶: 合庫-家人
 
   # ==========================================================================
   # 台新狗卡
@@ -172,6 +179,20 @@ detection_priority:
     canonical: Line Pay
   - alias: line
     canonical: Line Pay
+  - alias: 合庫-社團
+    canonical: 合庫-社團
+  - alias: 社團帳戶
+    canonical: 合庫-社團
+  - alias: 社團合庫
+    canonical: 合庫-社團
+  - alias: 公司社團
+    canonical: 合庫-社團
+  - alias: 合庫-家人
+    canonical: 合庫-家人
+  - alias: 家人合庫
+    canonical: 合庫-家人
+  - alias: 家人帳戶
+    canonical: 合庫-家人
   - alias: 合庫
     canonical: 合庫
   - alias: 大戶網銀
@@ -232,6 +253,8 @@ canonical_methods:
   - 現金
   - Line Pay
   - 合庫
+  - 合庫-社團
+  - 合庫-家人
   - 台新狗卡
   - 台新 Richart
   - 台新 Richart-日圓
