@@ -536,6 +536,16 @@ def reconcile_statement(*, statement_id: str, period: str, payment_methods: list
     consumed_ledger_ids: set[str] = set()
     consumed_batch_ids: set[str] = set()
 
+    # Pre-seed consumed ledger IDs from already-linked non-fee lines so reruns never
+    # let an unmatched/proposed line collide with a ledger entry already linked elsewhere.
+    for row in lines:
+        props = row.get("properties") or {}
+        if bool((props.get("是否手續費") or {}).get("checkbox")):
+            continue
+        for x in (props.get("對應帳目") or {}).get("relation") or []:
+            if isinstance(x, dict) and x.get("id"):
+                consumed_ledger_ids.add(x["id"])
+
     for row in lines:
         pid = row["id"]
         props = row.get("properties") or {}

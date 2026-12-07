@@ -19,8 +19,9 @@ import logging
 import os
 import re
 import sqlite3
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -29,9 +30,14 @@ import requests
 from pypdf import PdfReader
 
 from app.assistant_cli import (
+    _ASSISTANT_LAST_CREATED_KEY,
     _apply_sinopac_autobookkeeping,
     _backfill_missing_statement_dates,
+    _best_effort_sync_local_cache,
+    _build_entries_for_ingest,
     _drop_statement_lines_without_dates,
+    _fetch_ledger_page_ids_by_transaction_ids,
+    _link_statement_line_to_ledger,
     _normalize_bank_name,
     _normalize_statement_line_payment_methods,
 )
@@ -47,13 +53,21 @@ from app.services.gmail_scanner import (
     _gws_json,
     format_candidate_message,
 )
+from app.services.kv_store import KVStore
 from app.services.local_ledger import LocalLedger
 from app.services.lock_service import LockService
 from app.services.reconcile_statement import (
+    _date as _notion_date,
     _fetch_statement_lines,
+    _is_cashback_or_rebate_desc,
+    _is_payment_ack_line,
+    _notion_get_page,
+    _notion_patch_page,
     _notion_query,
+    _number as _notion_number,
     _rt_plain,
     _select_name,
+    _should_ignore_negative_transfer,
     _title_plain,
     format_reconcile_summary,
     reconcile_statement,
@@ -63,6 +77,7 @@ from app.services.statement_image_handler import (
     ensure_cc_statement_page,
     notion_create_cc_statement_lines,
 )
+from app.services.webhook_sender import send_to_webhook
 from app.shared.credit_card_config import get_bank_config
 
 logger = logging.getLogger(__name__)
@@ -187,6 +202,14 @@ def map_card_hint_with_section_map(
     return h
 
 
+def _extract_period_from_statement_ref(statement_id: str, title: str = "") -> str:
+    combined = f"{statement_id} {title}"
+    m = re.search(r"(20\d{2})[-/](0[1-9]|1[0-2])", combined)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}"
+    return ""
+
+
 def list_existing_notion_statements() -> list[dict[str, str]]:
     """Fetch recent statement headers from Notion CC Statements DB (best-effort)."""
     if not NOTION_TOKEN or not NOTION_CC_STATEMENTS_DB_ID:
@@ -206,12 +229,19 @@ def list_existing_notion_statements() -> list[dict[str, str]]:
         out: list[dict[str, str]] = []
         for r in rows:
             p = r.get("properties") or {}
+            title = _title_plain(p.get("Name") or {})
+            sid = _rt_plain(p.get("帳單ID") or {})
+            imp_dt = ((p.get("匯入時間") or {}).get("date") or {}).get("start") or str(r.get("created_time") or "")
+            note = _rt_plain(p.get("備註") or {})
             out.append(
                 {
                     "page_id": str(r.get("id") or ""),
-                    "title": _title_plain(p.get("Name") or {}),
+                    "title": title,
                     "bank": _select_name(p.get("銀行") or {}),
-                    "statement_id": _rt_plain(p.get("帳單ID") or {}),
+                    "statement_id": sid,
+                    "period": _extract_period_from_statement_ref(sid, title),
+                    "imported_at": str(imp_dt),
+                    "note": note,
                 }
             )
         return out
@@ -261,6 +291,105 @@ def infer_period_from_metadata(subject: str, filename: str, email_date: str = ""
     return datetime.now(TAIPEI_TZ).strftime("%Y-%m")
 
 
+def _parse_optional_amount(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return round(float(value), 2)
+    s = str(value).strip()
+    if not s:
+        return None
+    s = re.sub(r"(?i)nt\$|twd|\$|元|,", "", s).strip()
+    try:
+        return round(float(s), 2)
+    except Exception:
+        return None
+
+
+def _parse_optional_iso_date(value: Any) -> str | None:
+    s = str(value or "").strip()
+    if not s:
+        return None
+    m_iso = re.search(r"(20\d{2})[-/年.]\s*(1[0-2]|0?[1-9])[-/月.]\s*(3[01]|[12]\d|0?[1-9])", s)
+    if m_iso:
+        return f"{int(m_iso.group(1)):04d}-{int(m_iso.group(2)):02d}-{int(m_iso.group(3)):02d}"
+    m_roc = re.search(r"(1\d{2})[-/年.]\s*(1[0-2]|0?[1-9])[-/月.]\s*(3[01]|[12]\d|0?[1-9])", s)
+    if m_roc:
+        return f"{int(m_roc.group(1)) + 1911:04d}-{int(m_roc.group(2)):02d}-{int(m_roc.group(3)):02d}"
+    return None
+
+
+def normalize_billing_summary(raw: Any) -> dict[str, Any]:
+    """Normalize statement billing header fields (total due, due date, etc.)."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key in (
+        "total_due",
+        "minimum_payment",
+        "previous_balance",
+        "payment_received",
+        "new_charges_total",
+    ):
+        val = _parse_optional_amount(raw.get(key))
+        if val is not None:
+            out[key] = val
+    for key in ("due_date", "statement_date"):
+        val_d = _parse_optional_iso_date(raw.get(key))
+        if val_d is not None:
+            out[key] = val_d
+    return out
+
+
+_EXTRA_PAYMENT_ACK_KEYWORDS = (
+    "自動扣繳",
+    "網路銀行繳款",
+    "他行繳款",
+    "atm繳款",
+    "超商繳款",
+    "信用卡繳款",
+    "自行扣款",
+    "代扣款",
+)
+
+
+def _is_statement_payment_settlement_line(desc: str, twd_amount: float | None) -> bool:
+    if _is_payment_ack_line(desc):
+        return True
+    if _should_ignore_negative_transfer(amount_twd=twd_amount, desc=desc):
+        return True
+    if twd_amount is not None and float(twd_amount) < 0:
+        norm = (desc or "").replace(" ", "").lower()
+        if any(k in norm for k in _EXTRA_PAYMENT_ACK_KEYWORDS):
+            return True
+    return False
+
+
+def compute_statement_line_totals(items: list[dict[str, Any]]) -> dict[str, float]:
+    """Compute statement charges, credits/rebates, net lines total, and payment-ack sum."""
+    charges_total = 0.0
+    credits_total = 0.0
+    payment_ack_total = 0.0
+    for it in items:
+        amt = _parse_optional_amount(it.get("twd_amount"))
+        if amt is None:
+            continue
+        desc = str(it.get("description") or "")
+        if _is_statement_payment_settlement_line(desc, amt):
+            payment_ack_total += amt
+            continue
+        if amt > 0:
+            charges_total += amt
+        elif amt < 0:
+            credits_total += amt
+    return {
+        "charges_total": round(charges_total, 2),
+        "credits_total": round(credits_total, 2),
+        "net_lines_total": round(charges_total + credits_total, 2),
+        "payment_ack_total": round(payment_ack_total, 2),
+    }
+
+
 class StatementPdfRunner:
     def __init__(
         self,
@@ -272,8 +401,8 @@ class StatementPdfRunner:
         rules_path: Path | None = None,
     ):
         self.ledger = LocalLedger(db_path)
-        self.scanner = GmailExpenseScanner(db_path=self.ledger.db_path)
         self.api_key = api_key or load_gemini_api_key()
+        self.scanner = GmailExpenseScanner(db_path=self.ledger.db_path, api_key=self.api_key)
         self.model = (model or os.getenv("FAST_BK_STATEMENT_MODEL", "") or DEFAULT_STATEMENT_MODEL).strip()
         self.fallback_model = FALLBACK_STATEMENT_MODEL
         self.password_path = password_path
@@ -545,7 +674,7 @@ class StatementPdfRunner:
         section_map: list[dict[str, Any]] | None,
         period_hint: str,
         pdf_text: str,
-    ) -> tuple[str, list[TaishinStatementLine]]:
+    ) -> tuple[str, list[TaishinStatementLine], dict[str, Any]]:
         methods_str = "、".join(default_methods)
         mapping_hints: list[str] = []
         for rule in section_map or []:
@@ -555,12 +684,22 @@ class StatementPdfRunner:
                 mapping_hints.append(f"- 區塊標題含 {' / '.join(toks)} → card_hint 填 \"{pm}\"")
         mapping_block = ("\n卡別對照規則（請依每段消費所屬卡別標題填入標準名稱）：\n" + "\n".join(mapping_hints)) if mapping_hints else ""
         sys_prompt = f"""你是台灣信用卡月結帳單 PDF 解析器。
-請從以下「{bank}」信用卡帳單文字抽出所有「實際交易明細列」（包含消費、退款、回饋折抵、國外交易手續費、前期繳款入帳等）。
-忽略表頭、應繳總額摘要、循環利率、分期廣告、繳款聯條碼與注意事項。{mapping_block}
+請從以下「{bank}」信用卡帳單文字抽出兩部分資訊：
+1. `billing_summary`：整張帳單的繳款摘要（本期應繳總金額、最低應繳金額、繳款截止日、結帳日、上期應繳、已繳金額、本期新增消費）。
+2. `lines`：所有「實際交易明細列」（包含消費、退款、回饋折抵、國外交易手續費、前期繳款入帳等）；明細列內忽略表頭、小計/總計列、循環利率、分期廣告、繳款聯條碼與注意事項。{mapping_block}
 
 回傳單一 JSON（無 markdown 圍欄）：
 {{
   "period": "YYYY-MM（此期帳單月份，若不確定用 {period_hint}）",
+  "billing_summary": {{
+    "total_due": 本期應繳總金額數字或 null（整張帳單需繳納的總額，例如「本期應繳總額」「應繳總金額」「本期應繳金額」；若溢繳請保留負數）,
+    "minimum_payment": 最低應繳金額數字或 null,
+    "due_date": "YYYY-MM-DD（繳款截止日，注意民國年 115 = 2026）或 null",
+    "statement_date": "YYYY-MM-DD（結帳日）或 null",
+    "previous_balance": 上期應繳總額數字或 null,
+    "payment_received": 上期已繳金額數字或 null,
+    "new_charges_total": 本期新增消費/調整合計數字或 null
+  }},
   "lines": [
     {{
       "card_hint": "請優先填入允許的標準卡別名稱：{methods_str}（若無法判斷則填該段卡別標題原文）",
@@ -582,6 +721,7 @@ class StatementPdfRunner:
         period = str(data.get("period") or period_hint).strip()[:7]
         if not re.match(r"^20\d{2}-(0[1-9]|1[0-2])$", period):
             period = period_hint
+        billing_summary = normalize_billing_summary(data.get("billing_summary"))
         raw_lines = data.get("lines") or []
         lines: list[TaishinStatementLine] = []
         for item in raw_lines:
@@ -619,7 +759,24 @@ class StatementPdfRunner:
                     fee_reference_amount=fra_num,
                 )
             )
-        return period, lines
+        return period, lines, billing_summary
+
+    def _extract_cc_billing_summary_from_text(self, *, bank: str, pdf_text: str) -> dict[str, Any]:
+        """Lightweight extraction of billing summary (total due, due date) for existing runs."""
+        sys_prompt = f"""你是台灣信用卡帳單摘要抽取器。
+請從以下「{bank}」信用卡帳單文字抽出繳款資訊，回傳單一 JSON（無 markdown 圍欄）：
+{{
+  "total_due": 本期應繳總金額數字或 null（整張帳單需繳納的總額，例如「本期應繳總額」「應繳總金額」「本期應繳金額」；若溢繳請保留負數）,
+  "minimum_payment": 最低應繳金額數字或 null,
+  "due_date": "YYYY-MM-DD（繳款截止日，注意民國年 115 = 2026）或 null",
+  "statement_date": "YYYY-MM-DD（結帳日）或 null",
+  "previous_balance": 上期應繳總額數字或 null,
+  "payment_received": 上期已繳金額數字或 null,
+  "new_charges_total": 本期新增消費/調整合計數字或 null
+}}
+"""
+        data = self._call_gemini_json(system_prompt=sys_prompt, user_text=pdf_text[:20000])
+        return normalize_billing_summary(data)
 
     def _classify_unmatched_items(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Batch-classify unmatched statement rows with Gemini for clean 1-tap booking."""
@@ -914,7 +1071,7 @@ class StatementPdfRunner:
                     ),
                 }
 
-        period, lines = self._extract_cc_lines_from_text(
+        period, lines, billing_summary = self._extract_cc_lines_from_text(
             bank=bank,
             default_methods=cfg.payment_methods_default,
             section_map=cfg.statement_section_map,
@@ -983,6 +1140,10 @@ class StatementPdfRunner:
                 "bank": bank,
                 "period": period,
                 "filename": filename,
+                "billing_summary": billing_summary,
+                "computed_totals": compute_statement_line_totals(
+                    [{"description": ln.description, "twd_amount": ln.twd_amount} for ln in lines]
+                ),
                 "lines_extracted": len(lines),
                 "dropped_no_date": dropped,
                 "sample_lines": [ln.__dict__ for ln in lines[:10]],
@@ -1024,6 +1185,8 @@ class StatementPdfRunner:
 
         # Fetch unmatched non-fee, positive-charge rows from Notion to enqueue for 1-tap booking.
         notion_rows = _fetch_statement_lines(summary.statement_id)
+        parsed_notion_lines = [self._parse_notion_statement_line(r) for r in notion_rows]
+        computed_totals = compute_statement_line_totals(parsed_notion_lines)
         raw_unmatched: list[dict[str, Any]] = []
         for row in notion_rows:
             props = row.get("properties") or {}
@@ -1118,11 +1281,14 @@ class StatementPdfRunner:
             "period": period,
             "filename": filename,
             "statement_id": summary.statement_id,
+            "statement_page_id": summary.statement_page_id,
             "lines_total": summary.statement_lines_total,
             "matched": summary.matched,
             "ambiguous": summary.ambiguous,
             "unmatched": summary.unmatched,
             "candidates_created": len(created_candidates),
+            "billing_summary": billing_summary,
+            "computed_totals": computed_totals,
             "summary_text": format_reconcile_summary(summary),
             "unmatched_candidates": created_candidates,
         }
@@ -1144,8 +1310,15 @@ class StatementPdfRunner:
         )
 
         if notify_telegram:
+            total_due = billing_summary.get("total_due")
+            due_date = billing_summary.get("due_date")
+            if total_due is not None:
+                due_line = f"• 本期應繳總額：NT${round(float(total_due)):,}" + (f"（截止 {due_date}）" if due_date else "")
+            else:
+                due_line = f"• 明細淨額合計：NT${round(float(computed_totals['net_lines_total'])):,}"
             header = (
                 f"💳 {src['label']} {period} 自動對帳完成\n"
+                f"{due_line}\n"
                 f"• 明細總數：{summary.statement_lines_total}｜已匹配：{summary.matched}\n"
                 f"• 需人工確認：{summary.ambiguous}｜未匹配：{summary.unmatched}\n"
                 f"• 新增漏記補記候選：{len(created_candidates)} 筆"
@@ -1156,6 +1329,950 @@ class StatementPdfRunner:
                 candidates=created_candidates,
             )
         return result_payload
+
+    # ------------------------------------------------------------------
+    # Credit Card Statement Line Review & Reconciliation Actions
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_notion_statement_line(row: dict[str, Any]) -> dict[str, Any]:
+        props = row.get("properties") or {}
+        desc = _rt_plain(props.get("消費明細") or {}) or _title_plain(props.get("Name") or {})
+        trans_d = _notion_date(props.get("消費日") or {})
+        post_d = _notion_date(props.get("入帳起息日") or {})
+        twd = _notion_number(props.get("新臺幣金額") or {})
+        cur = (_select_name(props.get("幣別") or {}) or "TWD").upper()
+        foreign_amt = _notion_number(props.get("外幣金額") or {})
+        pay = _select_name(props.get("付款方式") or {}) or ""
+        is_fee = bool((props.get("是否手續費") or {}).get("checkbox") is True)
+        status = _select_name(props.get("對帳狀態") or {}) or "unmatched"
+        linked_ids = [
+            str(x.get("id"))
+            for x in ((props.get("對應帳目") or {}).get("relation") or [])
+            if isinstance(x, dict) and x.get("id")
+        ]
+        stmt_rels = [
+            str(x.get("id"))
+            for x in ((props.get("所屬帳單") or {}).get("relation") or [])
+            if isinstance(x, dict) and x.get("id")
+        ]
+        return {
+            "page_id": str(row.get("id") or ""),
+            "statement_page_id": stmt_rels[0] if stmt_rels else "",
+            "date": trans_d.isoformat() if trans_d else (post_d.isoformat() if post_d else ""),
+            "post_date": post_d.isoformat() if post_d else "",
+            "description": desc,
+            "twd_amount": float(twd) if twd is not None else 0.0,
+            "currency": cur,
+            "foreign_amount": float(foreign_amt) if foreign_amt is not None else None,
+            "payment_method": pay,
+            "is_fee": is_fee,
+            "status": status,
+            "linked_ledger_ids": linked_ids,
+        }
+
+    def _get_run_by_statement_id(self, statement_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM statement_runs WHERE statement_id = ? ORDER BY ran_at DESC LIMIT 1",
+                (statement_id,),
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["summary"] = json.loads(d.get("summary_json") or "{}")
+        except Exception:
+            d["summary"] = {}
+        return d
+
+    def _update_run_snapshot(
+        self,
+        statement_id: str,
+        *,
+        lines_total: int | None = None,
+        matched: int | None = None,
+        ambiguous: int | None = None,
+        unmatched: int | None = None,
+        billing_summary: dict[str, Any] | None = None,
+        computed_totals: dict[str, Any] | None = None,
+    ) -> None:
+        run = self._get_run_by_statement_id(statement_id)
+        if not run:
+            return
+        summary = dict(run.get("summary") or {})
+        if billing_summary:
+            summary["billing_summary"] = billing_summary
+        if computed_totals is not None:
+            summary["computed_totals"] = computed_totals
+        lt = run["lines_total"] if lines_total is None else int(lines_total)
+        mt = run["matched"] if matched is None else int(matched)
+        am = run["ambiguous"] if ambiguous is None else int(ambiguous)
+        um = run["unmatched"] if unmatched is None else int(unmatched)
+        summary.update({"lines_total": lt, "matched": mt, "ambiguous": am, "unmatched": um})
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE statement_runs
+                SET lines_total = ?, matched = ?, ambiguous = ?, unmatched = ?, summary_json = ?
+                WHERE id = ?
+                """,
+                (lt, mt, am, um, json.dumps(summary, ensure_ascii=False), int(run["id"])),
+            )
+
+    def _refresh_run_counts_from_notion(self, statement_id: str) -> dict[str, int]:
+        rows = _fetch_statement_lines(statement_id)
+        parsed = [self._parse_notion_statement_line(r) for r in rows]
+        counts = self._count_line_statuses(parsed)
+        self._update_run_snapshot(
+            statement_id,
+            lines_total=counts["lines_total"],
+            matched=counts["matched"],
+            ambiguous=counts["ambiguous"],
+            unmatched=counts["unmatched"],
+            computed_totals=compute_statement_line_totals(parsed),
+        )
+        return counts
+
+    @staticmethod
+    def _count_line_statuses(lines: list[dict[str, Any]]) -> dict[str, int]:
+        matched = 0
+        ambiguous = 0
+        unmatched = 0
+        ignored = 0
+        for ln in lines:
+            st = str(ln.get("status") or "")
+            if st == "matched":
+                matched += 1
+            elif st == "unmatched":
+                unmatched += 1
+            elif st in ("ignored", ""):
+                ignored += 1
+            else:
+                ambiguous += 1
+        return {
+            "lines_total": len(lines),
+            "matched": matched,
+            "ambiguous": ambiguous,
+            "unmatched": unmatched,
+            "ignored": ignored,
+        }
+
+    def _resolve_linked_ledgers(self, ledger_ids: list[str]) -> list[dict[str, Any]]:
+        if not ledger_ids:
+            return []
+        ph = ",".join("?" for _ in ledger_ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT page_id, transaction_id, date, item, currency, original_amount, twd_amount, payment_method, category
+                FROM transactions
+                WHERE page_id IN ({ph})
+                """,
+                ledger_ids,
+            ).fetchall()
+        by_id = {str(r["page_id"]): dict(r) for r in rows}
+        return [by_id[lid] for lid in ledger_ids if lid in by_id]
+
+    def _find_suggested_ledgers(
+        self,
+        *,
+        date_str: str,
+        twd_amount: float,
+        currency: str,
+        foreign_amount: float | None,
+        payment_method: str,
+        bank_methods: list[str],
+        consumed_ledger_ids: set[str],
+    ) -> list[dict[str, Any]]:
+        """Query local SQLite ledger cache for single or batch matches around ±3 days."""
+        if not date_str:
+            return []
+        try:
+            dt = datetime.strptime(date_str[:10], "%Y-%m-%d").date()
+        except Exception:
+            return []
+        d_start = (dt - timedelta(days=3)).isoformat()
+        d_end = (dt + timedelta(days=3)).isoformat()
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT page_id, transaction_id, batch_id, date, item, currency, original_amount,
+                       twd_amount, payment_method, category, tx_type, detail
+                FROM transactions
+                WHERE archived = 0 AND date BETWEEN ? AND ?
+                ORDER BY date ASC, page_id ASC
+                """,
+                (d_start, d_end),
+            ).fetchall()
+
+        allowed_methods = {m for m in ([payment_method] + list(bank_methods or [])) if m}
+        suggestions: list[tuple[int, int, dict[str, Any]]] = []
+        batch_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        abs_twd = abs(float(twd_amount))
+
+        # Avoid duplicate `local:<tx_id>` placeholder rows when a real Notion page_id exists for that tx_id
+        real_tx_ids = {
+            str(r["transaction_id"])
+            for r in rows
+            if r["transaction_id"] and not str(r["page_id"]).startswith("local:")
+        }
+
+        for r in rows:
+            rd = dict(r)
+            pid = str(rd["page_id"])
+            if pid in consumed_ledger_ids:
+                continue
+            if pid.startswith("local:") and str(rd.get("transaction_id") or "") in real_tx_ids:
+                continue
+            r_pay = str(rd.get("payment_method") or "")
+            r_cur = str(rd.get("currency") or "TWD").upper()
+            r_orig = float(rd.get("original_amount") or 0.0)
+            r_twd = float(rd.get("twd_amount") or r_orig)
+            same_card = (r_pay == payment_method) if payment_method else False
+            same_bank = r_pay in allowed_methods if allowed_methods else False
+
+            if rd.get("batch_id") and (same_card or same_bank):
+                batch_buckets[str(rd["batch_id"])].append(rd)
+
+            try:
+                day_diff = abs((datetime.strptime(str(rd["date"])[:10], "%Y-%m-%d").date() - dt).days)
+            except Exception:
+                day_diff = 3
+
+            exact_foreign = (
+                currency != "TWD"
+                and foreign_amount is not None
+                and r_cur == currency
+                and abs(abs(r_orig) - abs(float(foreign_amount))) <= (1.0 if currency == "JPY" else 0.1)
+            )
+            exact_twd = (
+                r_cur == "TWD"
+                and (round(r_orig, 2) == round(twd_amount, 2) or (twd_amount < 0 and round(abs(r_orig), 2) == round(abs_twd, 2)))
+            )
+            close_twd = abs(abs(r_twd) - abs_twd) <= max(5.0, abs_twd * 0.03)
+
+            score: int | None = None
+            reason = ""
+            if (exact_foreign or exact_twd) and (same_card or same_bank) and day_diff <= 2:
+                score = 0
+                reason = "金額與日期相符"
+            elif (exact_foreign or exact_twd) and (same_card or same_bank):
+                score = 1
+                reason = "金額相符（日期差 3 天）"
+            elif close_twd and (same_card or same_bank) and day_diff <= 2:
+                score = 2
+                reason = "金額相近（同卡）"
+            elif (exact_foreign or exact_twd) and day_diff <= 2:
+                score = 3
+                reason = f"金額相符（不同付款方式：{r_pay}）"
+            elif same_card and day_diff <= 1:
+                score = 4
+                reason = "同日同卡紀錄"
+
+            if score is not None:
+                suggestions.append(
+                    (
+                        score,
+                        day_diff,
+                        {
+                            "is_batch": False,
+                            "ledger_page_ids": [pid],
+                            "date": rd["date"],
+                            "item": rd["item"],
+                            "currency": r_cur,
+                            "original_amount": r_orig,
+                            "twd_amount": r_twd,
+                            "payment_method": r_pay,
+                            "category": rd["category"],
+                            "tx_type": rd["tx_type"],
+                            "match_reason": reason,
+                        },
+                    )
+                )
+
+        # Also check multi-entry batch sums (e.g. split receipts sharing a batch_id)
+        for bid, grp in batch_buckets.items():
+            if len(grp) < 2:
+                continue
+            sum_orig = sum(float(x.get("original_amount") or 0.0) for x in grp)
+            sum_twd = sum(float(x.get("twd_amount") or 0.0) for x in grp)
+            same_cur_all = len({str(x.get("currency") or "TWD").upper() for x in grp}) == 1
+            grp_cur = str(grp[0].get("currency") or "TWD").upper() if same_cur_all else "TWD"
+            match_twd = grp_cur == "TWD" and round(sum_orig, 2) == round(twd_amount, 2)
+            match_fx = (
+                currency != "TWD"
+                and foreign_amount is not None
+                and grp_cur == currency
+                and abs(abs(sum_orig) - abs(float(foreign_amount))) <= (1.0 if currency == "JPY" else 0.1)
+            )
+            if match_twd or match_fx:
+                names = " + ".join(str(x.get("item") or "") for x in grp[:4])
+                if len(grp) > 4:
+                    names += f" 等{len(grp)}筆"
+                suggestions.append(
+                    (
+                        0,
+                        0,
+                        {
+                            "is_batch": True,
+                            "batch_id": bid,
+                            "ledger_page_ids": [str(x["page_id"]) for x in grp],
+                            "date": grp[0]["date"],
+                            "item": f"批次拆帳 ({len(grp)}筆)：{names}",
+                            "currency": grp_cur,
+                            "original_amount": round(sum_orig, 2),
+                            "twd_amount": round(sum_twd, 2),
+                            "payment_method": grp[0]["payment_method"],
+                            "category": grp[0]["category"],
+                            "tx_type": grp[0]["tx_type"],
+                            "match_reason": "批次合計金額相符",
+                        },
+                    )
+                )
+
+        suggestions.sort(key=lambda t: (t[0], t[1]))
+        return [item for _, _, item in suggestions[:6]]
+
+    def _find_matching_pending_candidate(
+        self,
+        *,
+        date_str: str,
+        twd_amount: float,
+        currency: str,
+        foreign_amount: float | None,
+    ) -> dict[str, Any] | None:
+        if not date_str:
+            return None
+        try:
+            dt = datetime.strptime(date_str[:10], "%Y-%m-%d").date()
+        except Exception:
+            return None
+        d_start = (dt - timedelta(days=2)).isoformat()
+        d_end = (dt + timedelta(days=2)).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM gmail_candidates
+                WHERE status = 'pending' AND date BETWEEN ? AND ?
+                ORDER BY CASE WHEN source_kind = 'statement_pdf' THEN 0 ELSE 1 END, id DESC
+                """,
+                (d_start, d_end),
+            ).fetchall()
+        for r in rows:
+            d = dict(r)
+            c_cur = str(d.get("currency") or "TWD").upper()
+            c_orig = float(d.get("original_amount") or 0.0)
+            c_twd = float(d.get("twd_estimate") or c_orig)
+            if currency != "TWD" and foreign_amount is not None and c_cur == currency:
+                if abs(abs(c_orig) - abs(float(foreign_amount))) <= 0.5:
+                    return d
+            if abs(abs(c_twd) - abs(float(twd_amount))) <= 2.0:
+                return d
+        return None
+
+    def get_statement_details(
+        self,
+        *,
+        statement_id: str,
+        fetch_billing_if_missing: bool = False,
+        source_id: str | None = None,
+        message_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch live statement lines from Notion with totals, invoice enrichment & match suggestions."""
+        run = self._get_run_by_statement_id(statement_id)
+        summary = dict((run or {}).get("summary") or {})
+        billing_summary = normalize_billing_summary(summary.get("billing_summary"))
+
+        bank = str((run or {}).get("bank") or "")
+        period = str((run or {}).get("period") or "")
+        filename = str((run or {}).get("filename") or "")
+        eff_source_id = source_id or str((run or {}).get("source_id") or "")
+        eff_message_id = message_id or str((run or {}).get("message_id") or "")
+
+        if not bank and "-" in statement_id:
+            prefix = statement_id.split("-", 1)[0]
+            cfg_guess = get_bank_config(prefix)
+            if cfg_guess:
+                bank = cfg_guess.bank_name
+        cfg = get_bank_config(bank) if bank else None
+        bank_methods = list(cfg.payment_methods_default) if cfg else []
+
+        # Optional lightweight billing summary extraction for older runs that lack total_due
+        billing_warning = ""
+        if fetch_billing_if_missing and billing_summary.get("total_due") is None and eff_source_id and eff_message_id:
+            try:
+                src = self._get_source(eff_source_id)
+                msg = _gws_json(
+                    [
+                        "gmail",
+                        "users",
+                        "messages",
+                        "get",
+                        "--params",
+                        json.dumps({"userId": "me", "id": eff_message_id, "format": "full"}),
+                    ]
+                )
+                att = pick_best_pdf_attachment(
+                    find_pdf_attachments(msg.get("payload") or {}),
+                    str(src.get("filename_pattern") or ""),
+                )
+                if att:
+                    pdf_bytes = self._download_attachment_bytes(eff_message_id, att["attachment_id"])
+                    passwords = candidate_passwords_for_source(eff_source_id, password_path=self.password_path)
+                    dec = decrypt_pdf_bytes(pdf_bytes, passwords)
+                    if dec["status"] in ("unlocked", "not_encrypted") and dec["text"].strip():
+                        billing_summary = self._extract_cc_billing_summary_from_text(
+                            bank=bank or str(src.get("bank") or ""),
+                            pdf_text=dec["text"],
+                        )
+            except Exception as exc:
+                logger.warning("Backfill billing summary failed for %s: %s", statement_id, exc)
+                billing_warning = str(exc)
+
+        notion_rows = _fetch_statement_lines(statement_id)
+        parsed_lines = [self._parse_notion_statement_line(r) for r in notion_rows]
+        computed_totals = compute_statement_line_totals(parsed_lines)
+        counts = self._count_line_statuses(parsed_lines)
+
+        # Authoritatively sync the statement's date window from Notion so items deleted/archived
+        # in Notion are pruned from local SQLite before suggesting ledger matches.
+        valid_dates: list[datetime] = []
+        for ln in parsed_lines:
+            d_s = str(ln.get("date") or "")[:10]
+            if len(d_s) == 10:
+                try:
+                    valid_dates.append(datetime.strptime(d_s, "%Y-%m-%d"))
+                except Exception:
+                    pass
+        if valid_dates:
+            win_start = (min(valid_dates) - timedelta(days=4)).strftime("%Y-%m-%d")
+            win_end = (max(valid_dates) + timedelta(days=4)).strftime("%Y-%m-%d")
+            try:
+                self.ledger.sync_date_range_from_notion(start_date=win_start, end_date=win_end)
+            except Exception as exc:
+                logger.warning("Date-range Notion sync for %s (%s~%s) failed: %s", statement_id, win_start, win_end, exc)
+
+        statement_page_id = str(summary.get("statement_page_id") or "")
+        if not statement_page_id:
+            for ln in parsed_lines:
+                if ln.get("statement_page_id"):
+                    statement_page_id = str(ln["statement_page_id"])
+                    break
+
+        # Collect already-linked ledger IDs on matched lines so suggestions avoid already-matched entries
+        consumed_ledger_ids: set[str] = set()
+        for ln in parsed_lines:
+            if ln["status"] == "matched":
+                consumed_ledger_ids.update(ln["linked_ledger_ids"])
+
+        # Best-effort invoice pool lookup for non-matched rows
+        inv_pool = None
+        format_brief_fn = None
+        try:
+            from app.services.invoice_importer import InvoiceImporter, format_invoice_items_brief
+
+            inv_pool = InvoiceImporter(db_path=self.ledger.db_path)
+            format_brief_fn = format_invoice_items_brief
+        except Exception:
+            pass
+
+        enriched_lines: list[dict[str, Any]] = []
+        for ln in parsed_lines:
+            item_out = dict(ln)
+            item_out["linked_ledgers"] = self._resolve_linked_ledgers(ln["linked_ledger_ids"])
+            item_out["suggested_ledgers"] = []
+            item_out["invoice_brief"] = ""
+            item_out["candidate_id"] = None
+            item_out["suggested_item"] = ln["description"][:40]
+            item_out["suggested_category"] = "家庭/雜項"
+            item_out["suggested_necessity"] = "必要日常支出"
+            item_out["suggested_tx_type"] = "支出"
+            if ln["twd_amount"] < 0 and _is_cashback_or_rebate_desc(ln["description"]):
+                item_out["suggested_tx_type"] = "收入"
+                item_out["suggested_category"] = "個人/其他"
+                item_out["suggested_necessity"] = "N/A"
+            if not item_out["payment_method"] and bank_methods:
+                item_out["payment_method"] = bank_methods[0]
+
+            if ln["status"] in ("proposed", "unmatched"):
+                item_out["suggested_ledgers"] = self._find_suggested_ledgers(
+                    date_str=ln["date"],
+                    twd_amount=ln["twd_amount"],
+                    currency=ln["currency"],
+                    foreign_amount=ln["foreign_amount"],
+                    payment_method=item_out["payment_method"],
+                    bank_methods=bank_methods,
+                    consumed_ledger_ids=consumed_ledger_ids,
+                )
+                if inv_pool and format_brief_fn and ln["date"] and ln["twd_amount"] > 0:
+                    try:
+                        hits = inv_pool.lookup_for_transaction(
+                            date_str=ln["date"],
+                            twd_amount=ln["twd_amount"],
+                            currency=ln["currency"],
+                            original_amount=ln["foreign_amount"],
+                        )
+                        if hits:
+                            item_out["invoice_brief"] = format_brief_fn(hits[0])
+                    except Exception:
+                        pass
+                cand = self._find_matching_pending_candidate(
+                    date_str=ln["date"],
+                    twd_amount=ln["twd_amount"],
+                    currency=ln["currency"],
+                    foreign_amount=ln["foreign_amount"],
+                )
+                if cand:
+                    item_out["candidate_id"] = cand["id"]
+                    item_out["suggested_item"] = cand.get("item") or item_out["suggested_item"]
+                    item_out["suggested_category"] = cand.get("category") or item_out["suggested_category"]
+                    item_out["suggested_necessity"] = cand.get("necessity") or item_out["suggested_necessity"]
+
+            enriched_lines.append(item_out)
+
+        # Sort so actionable items (proposed, unmatched) appear cleanly by date
+        status_order = {"proposed": 0, "unmatched": 1, "matched": 2, "ignored": 3}
+        enriched_lines.sort(key=lambda x: (status_order.get(x["status"], 9), x.get("date") or "", x.get("description") or ""))
+
+        if run:
+            self._update_run_snapshot(
+                statement_id,
+                lines_total=counts["lines_total"],
+                matched=counts["matched"],
+                ambiguous=counts["ambiguous"],
+                unmatched=counts["unmatched"],
+                billing_summary=billing_summary or None,
+                computed_totals=computed_totals,
+            )
+        elif parsed_lines or billing_summary:
+            cache_mid = eff_message_id or f"notion:{statement_id}"
+            eff_period_save = period or _extract_period_from_statement_ref(statement_id)
+            self._save_run(
+                message_id=cache_mid,
+                source_id=eff_source_id,
+                bank=bank,
+                kind="credit_card",
+                period=eff_period_save,
+                filename=filename,
+                statement_id=statement_id,
+                status="ok",
+                lines_total=counts["lines_total"],
+                matched=counts["matched"],
+                ambiguous=counts["ambiguous"],
+                unmatched=counts["unmatched"],
+                candidates_created=0,
+                summary={
+                    "statement_id": statement_id,
+                    "statement_page_id": statement_page_id,
+                    "billing_summary": billing_summary,
+                    "computed_totals": computed_totals,
+                },
+            )
+
+        return {
+            "status": "ok",
+            "statement_id": statement_id,
+            "statement_page_id": statement_page_id,
+            "source_id": eff_source_id,
+            "message_id": eff_message_id,
+            "bank": bank,
+            "period": period,
+            "filename": filename,
+            "counts": counts,
+            "billing_summary": billing_summary,
+            "computed_totals": computed_totals,
+            "billing_warning": billing_warning,
+            "lines": enriched_lines,
+        }
+
+    def ignore_statement_line(
+        self,
+        *,
+        line_page_id: str,
+        statement_id: str | None = None,
+        candidate_id: int | None = None,
+    ) -> dict[str, Any]:
+        _notion_patch_page(line_page_id, {"對帳狀態": {"select": {"name": "ignored"}}})
+        if candidate_id:
+            try:
+                self.scanner.ignore_candidate(int(candidate_id))
+            except Exception as exc:
+                logger.warning("Failed ignoring linked candidate #%s: %s", candidate_id, exc)
+        counts = self._refresh_run_counts_from_notion(statement_id) if statement_id else None
+        return {
+            "status": "ok",
+            "line_page_id": line_page_id,
+            "new_status": "ignored",
+            "counts": counts,
+            "message": "🗑️ 已標記為忽略",
+        }
+
+    def reopen_statement_line(
+        self,
+        *,
+        line_page_id: str,
+        statement_id: str | None = None,
+    ) -> dict[str, Any]:
+        _notion_patch_page(line_page_id, {"對帳狀態": {"select": {"name": "unmatched"}}})
+        counts = self._refresh_run_counts_from_notion(statement_id) if statement_id else None
+        return {
+            "status": "ok",
+            "line_page_id": line_page_id,
+            "new_status": "unmatched",
+            "counts": counts,
+            "message": "↩️ 已恢復為未匹配",
+        }
+
+    def _resolve_real_notion_ledger_ids(self, ledger_page_ids: list[str]) -> list[str]:
+        real_ids: list[str] = []
+        local_tx_ids: list[str] = []
+        for lid in ledger_page_ids:
+            s = str(lid or "").strip()
+            if not s:
+                continue
+            if s.startswith("local:"):
+                local_tx_ids.append(s[6:])
+            else:
+                real_ids.append(s)
+        if local_tx_ids:
+            real_ids.extend(_fetch_ledger_page_ids_by_transaction_ids(local_tx_ids))
+        return sorted(set(real_ids))
+
+    def link_statement_line(
+        self,
+        *,
+        line_page_id: str,
+        ledger_page_ids: list[str],
+        statement_id: str | None = None,
+        statement_page_id: str | None = None,
+        candidate_id: int | None = None,
+    ) -> dict[str, Any]:
+        resolved_ids = self._resolve_real_notion_ledger_ids(ledger_page_ids)
+        if not resolved_ids:
+            return {"status": "error", "message": "找不到可綁定的 Notion 帳目 ID"}
+        # Guard against linking to pages that were deleted/archived in Notion
+        active_ids: list[str] = []
+        archived_ids: list[str] = []
+        for lid in resolved_ids:
+            try:
+                page = _notion_get_page(lid)
+                if page.get("archived") or page.get("in_trash"):
+                    archived_ids.append(lid)
+                else:
+                    active_ids.append(lid)
+            except Exception:
+                active_ids.append(lid)
+        if archived_ids:
+            self.ledger.mark_archived_by_page_ids(archived_ids)
+            return {
+                "status": "error",
+                "archived_ledger_ids": archived_ids,
+                "message": "⚠️ 所選帳目在 Notion 已被刪除，已從可綁定清單移除，請重新選擇。",
+            }
+        resolved_ids = active_ids
+        eff_stmt_page_id = str(statement_page_id or "").strip()
+        if not eff_stmt_page_id:
+            line_page = _notion_get_page(line_page_id)
+            lprops = (line_page or {}).get("properties") or {}
+            stmt_rel = [x.get("id") for x in ((lprops.get("所屬帳單") or {}).get("relation") or []) if x.get("id")]
+            if stmt_rel:
+                eff_stmt_page_id = str(stmt_rel[0])
+        _link_statement_line_to_ledger(
+            line_page_id=line_page_id,
+            ledger_page_ids=resolved_ids,
+            statement_page_id=eff_stmt_page_id,
+        )
+        if candidate_id:
+            try:
+                self.scanner.ignore_candidate(int(candidate_id))
+            except Exception as exc:
+                logger.warning("Failed resolving candidate #%s after link: %s", candidate_id, exc)
+        counts = self._refresh_run_counts_from_notion(statement_id) if statement_id else None
+        return {
+            "status": "ok",
+            "line_page_id": line_page_id,
+            "new_status": "matched",
+            "linked_ledger_ids": resolved_ids,
+            "linked_ledgers": self._resolve_linked_ledgers(resolved_ids),
+            "counts": counts,
+            "message": f"🔗 已綁定 {len(resolved_ids)} 筆帳目並標為已匹配",
+        }
+
+    def book_statement_line(
+        self,
+        *,
+        line_page_id: str,
+        item: str,
+        category: str,
+        payment_method: str,
+        necessity: str = "必要日常支出",
+        project: str = "日常",
+        tx_type: str | None = None,
+        detail: str | None = None,
+        statement_id: str | None = None,
+        statement_page_id: str | None = None,
+        candidate_id: int | None = None,
+        user_id: str = DEFAULT_TELEGRAM_CHAT_ID,
+    ) -> dict[str, Any]:
+        line_page = _notion_get_page(line_page_id)
+        parsed = self._parse_notion_statement_line(line_page)
+        eff_stmt_page_id = str(statement_page_id or parsed.get("statement_page_id") or "").strip()
+        eff_date = parsed.get("date") or datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d")
+        twd = float(parsed.get("twd_amount") or 0.0)
+        cur = str(parsed.get("currency") or "TWD").upper()
+        fa = parsed.get("foreign_amount")
+
+        eff_tx_type = (tx_type or "").strip() or ("收入" if (twd < 0 and _is_cashback_or_rebate_desc(parsed["description"])) else "支出")
+        if cur != "TWD" and fa is not None and float(fa) != 0:
+            orig_amt = abs(float(fa)) if eff_tx_type == "收入" else float(fa)
+            fx_rate = round(abs(twd) / abs(float(fa)), 4)
+        else:
+            cur = "TWD"
+            orig_amt = abs(twd) if eff_tx_type == "收入" else twd
+            fx_rate = 1.0
+
+        eff_necessity = "N/A" if eff_tx_type in ("收入", "轉帳", "提款") else (necessity or "必要日常支出")
+        eff_item = (item or "").strip() or parsed["description"][:40]
+        eff_detail = (detail or "").strip() or f"帳單核對轉記帳：{parsed['description'][:80]}"
+        eff_pay = (payment_method or "").strip() or parsed.get("payment_method") or "N/A"
+
+        payload = {
+            "entries": [
+                {
+                    "日期": eff_date,
+                    "品項": eff_item,
+                    "原幣別": cur,
+                    "原幣金額": orig_amt,
+                    "匯率": fx_rate,
+                    "付款方式": eff_pay,
+                    "分類": (category or "").strip() or "家庭/雜項",
+                    "必要性": eff_necessity,
+                    "專案": (project or "").strip() or "日常",
+                    "交易類型": eff_tx_type,
+                    "明細說明": eff_detail,
+                }
+            ]
+        }
+        try:
+            entries = _build_entries_for_ingest(payload, user_id=user_id)
+        except Exception as exc:
+            return {"status": "error", "message": f"驗證失敗：{exc}"}
+
+        if not send_to_webhook(entries[0], user_id=user_id):
+            return {"status": "error", "message": "❌ 寫入 Notion 失敗"}
+
+        tx_ids = [e.交易ID for e in entries if e.交易ID]
+        if user_id and tx_ids:
+            KVStore().set(_ASSISTANT_LAST_CREATED_KEY.format(user_id=user_id), {"transaction_ids": tx_ids}, ttl=1800)
+        _best_effort_sync_local_cache(entries)
+
+        ledger_page_ids = _fetch_ledger_page_ids_by_transaction_ids(tx_ids)
+        if ledger_page_ids:
+            _link_statement_line_to_ledger(
+                line_page_id=line_page_id,
+                ledger_page_ids=ledger_page_ids,
+                statement_page_id=eff_stmt_page_id,
+            )
+        else:
+            _notion_patch_page(line_page_id, {"對帳狀態": {"select": {"name": "matched"}}})
+
+        if candidate_id:
+            try:
+                now_iso = datetime.now(TAIPEI_TZ).isoformat()
+                with self._connect() as conn:
+                    conn.execute(
+                        "UPDATE gmail_candidates SET status = 'booked', payment_method = ?, resolved_at = ? WHERE id = ?",
+                        (eff_pay, now_iso, int(candidate_id)),
+                    )
+            except Exception as exc:
+                logger.warning("Failed marking candidate #%s booked: %s", candidate_id, exc)
+
+        counts = self._refresh_run_counts_from_notion(statement_id) if statement_id else None
+        e0 = entries[0]
+        amt_s = f"{e0.原幣別} {e0.原幣金額:g}" if e0.原幣別 != "TWD" else f"NT${round(e0.原幣金額):,}"
+        return {
+            "status": "ok",
+            "line_page_id": line_page_id,
+            "new_status": "matched",
+            "transaction_ids": tx_ids,
+            "linked_ledger_ids": ledger_page_ids,
+            "counts": counts,
+            "message": f"✅ 已轉記帳並匹配｜{e0.品項} {amt_s}（{e0.付款方式} · {e0.分類}）",
+        }
+
+    def list_credit_card_history(
+        self,
+        *,
+        period: str | None = None,
+        bank: str | None = None,
+    ) -> dict[str, Any]:
+        """List all historical credit card statements across periods (Notion + local SQLite runs)."""
+        with self._connect() as conn:
+            run_rows = conn.execute(
+                "SELECT * FROM statement_runs WHERE kind = 'credit_card' ORDER BY period DESC, ran_at DESC"
+            ).fetchall()
+
+        merged: dict[str, dict[str, Any]] = {}
+        for r in run_rows:
+            d = dict(r)
+            sid = str(d.get("statement_id") or "").strip()
+            if not sid:
+                continue
+            try:
+                summ = json.loads(d.get("summary_json") or "{}")
+            except Exception:
+                summ = {}
+            mid = str(d.get("message_id") or "")
+            real_mid = "" if mid.startswith("notion:") else mid
+            # Prefer real Gmail-linked run over synthetic notion: cache if both exist
+            if sid in merged and merged[sid].get("message_id") and not real_mid:
+                continue
+            eff_period = str(d.get("period") or "") or _extract_period_from_statement_ref(sid)
+            merged[sid] = {
+                "statement_id": sid,
+                "statement_page_id": str(summ.get("statement_page_id") or ""),
+                "bank": str(d.get("bank") or ""),
+                "period": eff_period,
+                "title": f"{d.get('bank') or ''} {eff_period}".strip() or sid,
+                "filename": str(d.get("filename") or ""),
+                "source_id": str(d.get("source_id") or ""),
+                "message_id": real_mid,
+                "ran_at": str(d.get("ran_at") or ""),
+                "imported_at": str(d.get("ran_at") or ""),
+                "has_local_run": True,
+                "counts": {
+                    "lines_total": int(d.get("lines_total") or 0),
+                    "matched": int(d.get("matched") or 0),
+                    "ambiguous": int(d.get("ambiguous") or 0),
+                    "unmatched": int(d.get("unmatched") or 0),
+                },
+                "billing_summary": normalize_billing_summary(summ.get("billing_summary")),
+                "computed_totals": summ.get("computed_totals") or {},
+            }
+
+        for row in list_existing_notion_statements():
+            sid = str(row.get("statement_id") or "").strip()
+            if not sid:
+                continue
+            eff_bank = str(row.get("bank") or "")
+            eff_period = str(row.get("period") or "") or _extract_period_from_statement_ref(sid, row.get("title") or "")
+            if sid in merged:
+                if not merged[sid].get("statement_page_id") and row.get("page_id"):
+                    merged[sid]["statement_page_id"] = row["page_id"]
+                if not merged[sid].get("bank") and eff_bank:
+                    merged[sid]["bank"] = eff_bank
+                if not merged[sid].get("period") and eff_period:
+                    merged[sid]["period"] = eff_period
+                if row.get("title"):
+                    merged[sid]["title"] = row["title"]
+                if row.get("imported_at") and not merged[sid].get("imported_at"):
+                    merged[sid]["imported_at"] = row["imported_at"]
+            else:
+                merged[sid] = {
+                    "statement_id": sid,
+                    "statement_page_id": str(row.get("page_id") or ""),
+                    "bank": eff_bank,
+                    "period": eff_period,
+                    "title": str(row.get("title") or sid),
+                    "filename": "",
+                    "source_id": "",
+                    "message_id": "",
+                    "ran_at": "",
+                    "imported_at": str(row.get("imported_at") or ""),
+                    "has_local_run": False,
+                    "counts": None,
+                    "billing_summary": {},
+                    "computed_totals": {},
+                }
+
+        all_items = list(merged.values())
+        all_items.sort(
+            key=lambda x: (x.get("period") or "", x.get("ran_at") or x.get("imported_at") or "", x.get("statement_id") or ""),
+            reverse=True,
+        )
+        periods = sorted({x["period"] for x in all_items if x.get("period")}, reverse=True)
+        banks = sorted({x["bank"] for x in all_items if x.get("bank")})
+
+        p_filter = (period or "").strip()
+        b_filter = (bank or "").strip()
+        filtered = [
+            x
+            for x in all_items
+            if (not p_filter or x.get("period") == p_filter)
+            and (not b_filter or x.get("bank") == b_filter)
+        ]
+
+        return {
+            "status": "ok",
+            "statements": filtered,
+            "periods": periods,
+            "banks": banks,
+            "total": len(filtered),
+        }
+
+    def rerun_reconcile(
+        self,
+        *,
+        statement_id: str,
+        bank: str | None = None,
+        period: str | None = None,
+        sync_ledger: bool = True,
+    ) -> dict[str, Any]:
+        """Re-run reconciliation on an existing Notion statement without duplicating lines."""
+        run = self._get_run_by_statement_id(statement_id)
+        eff_bank = (bank or "").strip() or str((run or {}).get("bank") or "")
+        eff_period = (period or "").strip() or str((run or {}).get("period") or "") or _extract_period_from_statement_ref(statement_id)
+
+        if not eff_bank and "-" in statement_id:
+            prefix = statement_id.split("-", 1)[0]
+            cfg_guess = get_bank_config(prefix)
+            if cfg_guess:
+                eff_bank = cfg_guess.bank_name
+
+        if not eff_bank or not eff_period:
+            for nr in list_existing_notion_statements():
+                if nr.get("statement_id") == statement_id:
+                    eff_bank = eff_bank or str(nr.get("bank") or "")
+                    eff_period = eff_period or str(nr.get("period") or "")
+                    break
+
+        eff_bank_norm = _normalize_bank_name(eff_bank) if eff_bank else ""
+        cfg = get_bank_config(eff_bank_norm) if eff_bank_norm else None
+        payment_methods = list(cfg.payment_methods_default) if cfg else []
+
+        if not payment_methods:
+            # Fallback: infer payment methods from existing lines on this statement
+            existing_rows = _fetch_statement_lines(statement_id)
+            inferred = sorted(
+                {
+                    self._parse_notion_statement_line(r)["payment_method"]
+                    for r in existing_rows
+                    if self._parse_notion_statement_line(r)["payment_method"]
+                }
+            )
+            payment_methods = inferred
+
+        if sync_ledger:
+            try:
+                self.ledger.sync_from_notion(full=False)
+            except Exception as exc:
+                logger.warning("Incremental Notion sync before rerun reconcile failed: %s", exc)
+
+        reconcile_statement(
+            statement_id=statement_id,
+            period=eff_period or datetime.now(TAIPEI_TZ).strftime("%Y-%m"),
+            payment_methods=payment_methods,
+            bank=eff_bank_norm or "台新",
+        )
+        details = self.get_statement_details(statement_id=statement_id)
+        c = details["counts"]
+        details["rerun"] = True
+        details["message"] = (
+            f"🔁 重新配對完成！已匹配 {c['matched']}｜需確認 {c['ambiguous']}｜未匹配 {c['unmatched']}｜忽略 {c['ignored']}"
+        )
+        return details
 
     def _run_bank_statement_scan(
         self,

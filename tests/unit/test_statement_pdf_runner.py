@@ -4,15 +4,22 @@
 from __future__ import annotations
 
 import io
+import json
+import sqlite3
+from unittest.mock import patch
 
 from pypdf import PdfWriter
 
+from app.dashboard_app import create_dashboard_app
 from app.services.statement_pdf_runner import (
+    StatementPdfRunner,
+    compute_statement_line_totals,
     decrypt_pdf_bytes,
     find_matching_notion_statements,
     find_pdf_attachments,
     infer_period_from_metadata,
     map_card_hint_with_section_map,
+    normalize_billing_summary,
     pick_best_pdf_attachment,
 )
 from app.shared.credit_card_config import get_bank_config
@@ -111,3 +118,361 @@ def test_dbs_bank_config_supported():
     assert cfg.bank_key == "dbs"
     assert "星展永續卡" in cfg.payment_methods_default
     assert get_bank_config("DBS").bank_key == "dbs"
+
+
+def test_normalize_billing_summary_and_line_totals():
+    bs = normalize_billing_summary(
+        {
+            "total_due": "NT$12,345",
+            "minimum_payment": "1,235",
+            "due_date": "115/12/20",
+            "statement_date": "2026/12/05",
+            "previous_balance": "8,000",
+            "payment_received": "-8,000",
+            "new_charges_total": "12,345",
+        }
+    )
+    assert bs["total_due"] == 12345.0
+    assert bs["minimum_payment"] == 1235.0
+    assert bs["due_date"] == "2026-12-20"
+    assert bs["statement_date"] == "2026-12-05"
+
+    totals = compute_statement_line_totals(
+        [
+            {"description": "上期繳款已入帳", "twd_amount": -8000},
+            {"description": "COSTCO 內湖", "twd_amount": 3200},
+            {"description": "全家便利商店", "twd_amount": 145},
+            {"description": "現金回饋折抵", "twd_amount": -50},
+        ]
+    )
+    assert totals["charges_total"] == 3345.0
+    assert totals["credits_total"] == -50.0
+    assert totals["net_lines_total"] == 3295.0
+    assert totals["payment_ack_total"] == -8000.0
+
+
+def _fake_notion_line(
+    page_id: str,
+    *,
+    date_s: str,
+    desc: str,
+    twd: float,
+    status: str,
+    payment: str = "富邦 Costco",
+    currency: str = "TWD",
+    foreign_amt: float | None = None,
+    is_fee: bool = False,
+    linked_ids: list[str] | None = None,
+    stmt_page_id: str = "stmt-page-1",
+) -> dict:
+    return {
+        "id": page_id,
+        "properties": {
+            "Name": {"title": [{"plain_text": desc[:40]}]},
+            "消費明細": {"rich_text": [{"plain_text": desc}]},
+            "消費日": {"date": {"start": date_s}},
+            "入帳起息日": {"date": {"start": date_s}},
+            "新臺幣金額": {"number": twd},
+            "幣別": {"select": {"name": currency}},
+            "外幣金額": {"number": foreign_amt},
+            "付款方式": {"select": {"name": payment}},
+            "是否手續費": {"checkbox": is_fee},
+            "對帳狀態": {"select": {"name": status}},
+            "對應帳目": {"relation": [{"id": x} for x in (linked_ids or [])]},
+            "所屬帳單": {"relation": [{"id": stmt_page_id}]},
+        },
+    }
+
+
+def test_statement_details_and_line_actions(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    db_path = tmp_path / "ledger.db"
+    runner = StatementPdfRunner(db_path=db_path, api_key="test-key")
+
+    # Seed local SQLite transactions (including two same-amount candidates for ambiguous line + one batch)
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            INSERT INTO transactions (
+                page_id, transaction_id, batch_id, date, year_month, item,
+                currency, original_amount, fx_rate, fee, twd_amount,
+                category, category_l1, category_l2, project, payment_method,
+                necessity, tx_type, advance_status, counterparty, detail, note, last_edited_time, archived
+            ) VALUES
+            ('led-1', 'tx-1', '', '2026-11-10', '2026-11', 'Costco 食品', 'TWD', 1200, 1, 0, 1200, '飲食/食材', '飲食', '飲食/食材', '日常', '富邦 Costco', '必要日常支出', '支出', '無', '', '', '', '2026-11-10', 0),
+            ('led-2', 'tx-2', '', '2026-11-11', '2026-11', 'Costco 日用品', 'TWD', 1200, 1, 0, 1200, '購物/日用品', '購物', '購物/日用品', '日常', '富邦 Costco', '必要日常支出', '支出', '無', '', '', '', '2026-11-11', 0),
+            ('led-m', 'tx-m', '', '2026-11-05', '2026-11', '加油', 'TWD', 900, 1, 0, 900, '交通/加油', '交通', '交通/加油', '日常', '富邦 Costco', '必要日常支出', '支出', '無', '', '', '', '2026-11-05', 0)
+            """
+        )
+
+    cand_id = runner.scanner.create_manual_candidate(
+        {
+            "message_id": "stmt:m1:0",
+            "date": "2026-11-15",
+            "time": None,
+            "item": "星巴克",
+            "currency": "TWD",
+            "original_amount": 165,
+            "twd_estimate": 165,
+            "payment_method": "富邦 Costco",
+            "category": "飲食/飲料",
+            "necessity": "療癒性支出",
+            "project": "日常",
+            "tx_type": "支出",
+            "detail": "富邦 2026-11 帳單未匹配",
+            "sender": "富邦信用卡",
+            "subject": "富邦帳單",
+            "source_kind": "statement_pdf",
+        }
+    )
+
+    runner._save_run(
+        message_id="msg-fubon-11",
+        source_id="fubon_cc",
+        bank="富邦",
+        kind="credit_card",
+        period="2026-11",
+        filename="2026年11月信用卡帳單.pdf",
+        statement_id="fubon-2026-11-test",
+        status="ok",
+        lines_total=4,
+        matched=1,
+        ambiguous=1,
+        unmatched=1,
+        candidates_created=1,
+        summary={
+            "statement_page_id": "stmt-page-1",
+            "billing_summary": {"total_due": 2265.0, "due_date": "2026-12-15"},
+        },
+    )
+
+    fake_rows = [
+        _fake_notion_line("line-prop", date_s="2026-11-10", desc="好市多內湖店", twd=1200, status="proposed"),
+        _fake_notion_line("line-unm", date_s="2026-11-15", desc="STARBUCKS TAIPEI", twd=165, status="unmatched"),
+        _fake_notion_line("line-m", date_s="2026-11-05", desc="中油加油站", twd=900, status="matched", linked_ids=["led-m"]),
+        _fake_notion_line("line-ack", date_s="2026-11-02", desc="上期繳款已入帳", twd=-5000, status="ignored"),
+    ]
+
+    with patch("app.services.statement_pdf_runner._fetch_statement_lines", return_value=fake_rows):
+        details = runner.get_statement_details(statement_id="fubon-2026-11-test")
+
+    assert details["status"] == "ok"
+    assert details["billing_summary"]["total_due"] == 2265.0
+    assert details["billing_summary"]["due_date"] == "2026-12-15"
+    assert details["computed_totals"]["net_lines_total"] == 2265.0
+    assert details["computed_totals"]["payment_ack_total"] == -5000.0
+    assert details["counts"] == {"lines_total": 4, "matched": 1, "ambiguous": 1, "unmatched": 1, "ignored": 1}
+
+    by_pid = {ln["page_id"]: ln for ln in details["lines"]}
+    assert len(by_pid["line-prop"]["suggested_ledgers"]) == 2
+    assert by_pid["line-unm"]["candidate_id"] == cand_id
+    assert by_pid["line-unm"]["suggested_item"] == "星巴克"
+    assert by_pid["line-m"]["linked_ledgers"][0]["item"] == "加油"
+
+    # Test ignore + link + reopen + dashboard endpoints
+    app = create_dashboard_app(db_path=db_path)
+    client = app.test_client()
+
+    r_page = client.get("/statements")
+    assert r_page.status_code == 200
+    assert "stmtReviewCard" in r_page.get_data(as_text=True)
+
+    with (
+        patch("app.services.statement_pdf_runner._notion_patch_page") as mock_patch,
+        patch("app.services.statement_pdf_runner._fetch_statement_lines", return_value=fake_rows),
+    ):
+        r_ign = client.post(
+            "/api/statements/lines/line-unm/ignore",
+            json={"statement_id": "fubon-2026-11-test", "candidate_id": cand_id},
+        )
+        assert r_ign.status_code == 200
+        assert r_ign.get_json()["new_status"] == "ignored"
+        mock_patch.assert_called_once_with("line-unm", {"對帳狀態": {"select": {"name": "ignored"}}})
+        assert runner.scanner.get_candidate(cand_id)["status"] == "ignored"
+
+    with (
+        patch("app.services.statement_pdf_runner._link_statement_line_to_ledger") as mock_link,
+        patch("app.services.statement_pdf_runner._fetch_statement_lines", return_value=fake_rows),
+    ):
+        r_lnk = client.post(
+            "/api/statements/lines/line-prop/link",
+            json={
+                "ledger_page_ids": ["led-1"],
+                "statement_id": "fubon-2026-11-test",
+                "statement_page_id": "stmt-page-1",
+            },
+        )
+        assert r_lnk.status_code == 200
+        assert r_lnk.get_json()["new_status"] == "matched"
+        mock_link.assert_called_once_with(
+            line_page_id="line-prop",
+            ledger_page_ids=["led-1"],
+            statement_page_id="stmt-page-1",
+        )
+
+    with (
+        patch("app.services.statement_pdf_runner._notion_get_page", return_value=fake_rows[1]),
+        patch("app.services.statement_pdf_runner.send_to_webhook", return_value=True),
+        patch("app.services.statement_pdf_runner._best_effort_sync_local_cache"),
+        patch("app.services.statement_pdf_runner._fetch_ledger_page_ids_by_transaction_ids", return_value=["led-new"]),
+        patch("app.services.statement_pdf_runner._link_statement_line_to_ledger") as mock_link2,
+        patch("app.services.statement_pdf_runner._fetch_statement_lines", return_value=fake_rows),
+    ):
+        r_book = client.post(
+            "/api/statements/lines/line-unm/book",
+            json={
+                "item": "星巴克拿鐵",
+                "category": "家庭/雜項",
+                "payment_method": "富邦 Costco",
+                "necessity": "療癒性支出",
+                "statement_id": "fubon-2026-11-test",
+                "statement_page_id": "stmt-page-1",
+            },
+        )
+        assert r_book.status_code == 200
+        body_book = r_book.get_json()
+        assert body_book["status"] == "ok"
+        assert body_book["new_status"] == "matched"
+        mock_link2.assert_called_once_with(
+            line_page_id="line-unm",
+            ledger_page_ids=["led-new"],
+            statement_page_id="stmt-page-1",
+        )
+
+    # Test historical CC statement query (merges SQLite runs + Notion-only past statements, supports period/bank filters)
+    notion_hist = [
+        {
+            "page_id": "stmt-page-1",
+            "title": "富邦 2026-11",
+            "bank": "富邦",
+            "statement_id": "fubon-2026-11-test",
+            "period": "2026-11",
+            "imported_at": "2026-12-07T23:37:00+08:00",
+            "note": "",
+        },
+        {
+            "page_id": "stmt-page-old",
+            "title": "台新 2026-10",
+            "bank": "台新",
+            "statement_id": "taishin-2026-10-20261105-100000",
+            "period": "2026-10",
+            "imported_at": "2026-11-05T10:00:00+08:00",
+            "note": "",
+        },
+    ]
+    with patch("app.services.statement_pdf_runner.list_existing_notion_statements", return_value=notion_hist):
+        r_hist_all = client.get("/api/statements/history")
+        assert r_hist_all.status_code == 200
+        h_all = r_hist_all.get_json()
+        assert h_all["periods"] == ["2026-11", "2026-10"]
+        assert h_all["banks"] == ["台新", "富邦"]
+        assert len(h_all["statements"]) == 2
+
+        r_hist_oct = client.get("/api/statements/history?period=2026-10")
+        h_oct = r_hist_oct.get_json()
+        assert len(h_oct["statements"]) == 1
+        assert h_oct["statements"][0]["statement_id"] == "taishin-2026-10-20261105-100000"
+        assert h_oct["statements"][0]["has_local_run"] is False
+
+    # Test rerun reconcile without duplicating PDF import
+    updated_rows = [
+        _fake_notion_line("line-prop", date_s="2026-11-10", desc="好市多內湖店", twd=1200, status="matched", linked_ids=["led-1"]),
+        _fake_notion_line("line-unm", date_s="2026-11-15", desc="STARBUCKS TAIPEI", twd=165, status="matched", linked_ids=["led-2"]),
+        _fake_notion_line("line-m", date_s="2026-11-05", desc="中油加油站", twd=900, status="matched", linked_ids=["led-m"]),
+        _fake_notion_line("line-ack", date_s="2026-11-02", desc="上期繳款已入帳", twd=-5000, status="ignored"),
+    ]
+    with (
+        patch("app.services.statement_pdf_runner.reconcile_statement") as mock_rec,
+        patch("app.services.statement_pdf_runner._fetch_statement_lines", return_value=updated_rows),
+        patch("app.services.local_ledger.LocalLedger.sync_from_notion") as mock_sync,
+    ):
+        r_rerun = client.post(
+            "/api/statements/fubon-2026-11-test/rerun",
+            json={"bank": "富邦", "period": "2026-11"},
+        )
+        assert r_rerun.status_code == 200
+        body_rerun = r_rerun.get_json()
+        assert body_rerun["rerun"] is True
+        assert body_rerun["counts"]["matched"] == 3
+        assert body_rerun["counts"]["ambiguous"] == 0
+        assert body_rerun["counts"]["unmatched"] == 0
+        mock_sync.assert_called_once_with(full=False)
+        mock_rec.assert_called_once()
+        assert mock_rec.call_args.kwargs["statement_id"] == "fubon-2026-11-test"
+        assert mock_rec.call_args.kwargs["bank"] == "富邦"
+
+    # Test link_statement_line rejects deleted/archived Notion page and archives it locally
+    with patch("app.services.statement_pdf_runner._notion_get_page", return_value={"id": "led-2", "archived": True}):
+        r_dead = client.post(
+            "/api/statements/lines/line-prop/link",
+            json={"ledger_page_ids": ["led-2"], "statement_id": "fubon-2026-11-test"},
+        )
+        assert r_dead.status_code == 400
+        body_dead = r_dead.get_json()
+        assert body_dead["archived_ledger_ids"] == ["led-2"]
+        with sqlite3.connect(str(db_path)) as conn:
+            arch_flag = conn.execute("SELECT archived FROM transactions WHERE page_id = 'led-2'").fetchone()[0]
+            assert arch_flag == 1
+
+
+def test_sync_date_range_prunes_deleted_notion_pages(tmp_path):
+    from unittest.mock import MagicMock
+    from app.services.local_ledger import LocalLedger
+
+    db_path = tmp_path / "ledger.db"
+    ledger = LocalLedger(db_path)
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            INSERT INTO transactions (
+                page_id, transaction_id, batch_id, date, year_month, item,
+                currency, original_amount, fx_rate, fee, twd_amount,
+                category, category_l1, category_l2, project, payment_method,
+                necessity, tx_type, advance_status, counterparty, detail, note, last_edited_time, archived
+            ) VALUES
+            ('keep-in-range', 'tx-a', '', '2026-11-10', '2026-11', '保留消費', 'TWD', 500, 1, 0, 500, '飲食/外食', '飲食', '飲食/外食', '日常', '富邦 Costco', '必要日常支出', '支出', '無', '', '', '', '2026-11-10', 0),
+            ('deleted-in-notion', 'tx-b', '', '2026-11-11', '2026-11', '已刪除消費', 'TWD', 500, 1, 0, 500, '飲食/外食', '飲食', '飲食/外食', '日常', '富邦 Costco', '必要日常支出', '支出', '無', '', '', '', '2026-11-11', 0),
+            ('outside-range', 'tx-c', '', '2026-10-01', '2026-10', '上月消費', 'TWD', 300, 1, 0, 300, '飲食/外食', '飲食', '飲食/外食', '日常', '富邦 Costco', '必要日常支出', '支出', '無', '', '', '', '2026-10-01', 0)
+            """
+        )
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "has_more": False,
+        "results": [
+            {
+                "id": "keep-in-range",
+                "archived": False,
+                "last_edited_time": "2026-12-08T00:00:00.000Z",
+                "properties": {
+                    "品項": {"title": [{"plain_text": "保留消費"}]},
+                    "日期": {"date": {"start": "2026-11-10"}},
+                    "原幣別": {"select": {"name": "TWD"}},
+                    "原幣金額": {"number": 500},
+                    "匯率": {"number": 1},
+                    "付款方式": {"select": {"name": "富邦 Costco"}},
+                    "分類": {"select": {"name": "飲食/外食"}},
+                    "專案": {"select": {"name": "日常"}},
+                    "必要性": {"select": {"name": "必要日常支出"}},
+                    "交易類型": {"select": {"name": "支出"}},
+                    "交易ID": {"rich_text": [{"plain_text": "tx-a"}]},
+                },
+            }
+        ],
+    }
+
+    with patch("app.services.local_ledger.requests.post", return_value=mock_resp):
+        res = ledger.sync_date_range_from_notion(
+            start_date="2026-11-05",
+            end_date="2026-11-20",
+            token="test-tok",
+            database_id="test-db",
+        )
+
+    assert res["archived_removed"] == 1
+    with sqlite3.connect(str(db_path)) as conn:
+        rows = dict(conn.execute("SELECT page_id, archived FROM transactions").fetchall())
+    assert rows["keep-in-range"] == 0
+    assert rows["deleted-in-notion"] == 1
+    assert rows["outside-range"] == 0

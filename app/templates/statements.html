@@ -53,17 +53,57 @@
     .card-head h2 { margin: 0; font-size: 17px; }
     .hint { font-size: 12.5px; color: var(--muted); }
 
-    select, button {
+    select, button, input[type="text"] {
       background: var(--surface-2); color: var(--text);
       border: 1px solid var(--border); border-radius: 10px;
-      padding: 8px 12px; font-size: 13.5px; cursor: pointer; font-weight: 600;
+      padding: 8px 12px; font-size: 13.5px; font-weight: 600;
     }
+    select, button { cursor: pointer; }
+    input[type="text"] { font-weight: 500; }
     button:hover { border-color: var(--sky); }
     button.primary { background: #0284c7; border-color: #38bdf8; }
     button.primary:hover { background: #0369a1; }
     button.small { padding: 5px 10px; font-size: 12.5px; }
+    button.amber { background: rgba(251, 191, 36, 0.16); border-color: rgba(251, 191, 36, 0.48); color: #fcd34d; }
     button.danger { background: rgba(251, 113, 133, 0.14); border-color: rgba(251, 113, 133, 0.45); color: #fda4af; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .tag.rose { background: rgba(251, 113, 133, 0.16); color: #fb7185; }
+    .kpi-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 10px; margin-bottom: 14px;
+    }
+    .kpi-box {
+      background: var(--surface-2); border: 1px solid var(--border);
+      border-radius: 12px; padding: 11px 14px;
+    }
+    .kpi-box.highlight {
+      border-color: rgba(56, 189, 248, 0.55);
+      background: rgba(56, 189, 248, 0.08);
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); }
+    .kpi-val { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .tab-bar { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+    .tab-btn { padding: 5px 12px; font-size: 12.5px; border-radius: 999px; }
+    .tab-btn.active { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    .suggest-box {
+      background: rgba(15, 23, 42, 0.55); border: 1px solid var(--border);
+      border-radius: 10px; padding: 7px 9px; margin-bottom: 6px;
+    }
+    .suggest-row {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; padding: 4px 0; border-bottom: 1px dashed rgba(38, 53, 84, 0.6);
+      font-size: 12.5px; flex-wrap: wrap;
+    }
+    .suggest-row:last-child { border-bottom: none; padding-bottom: 0; }
+    .inline-book-form {
+      margin-top: 8px; padding: 10px; border-radius: 10px;
+      background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(56, 189, 248, 0.35);
+      display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+    }
+    .inline-book-form input[type="text"], .inline-book-form select {
+      padding: 5px 8px; font-size: 12.5px; border-radius: 8px;
+    }
 
     .table-wrap { overflow-x: auto; border-radius: 10px; border: 1px solid var(--border); }
     table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
@@ -139,7 +179,7 @@
         </div>
       </div>
       <div id="invImportBanner" style="display:none;margin-bottom:10px;"></div>
-      <div class="table-wrap" style="max-height:280px;">
+      <div class="table-wrap" id="invTableWrap" style="max-height:280px;">
         <table>
           <thead>
             <tr>
@@ -205,12 +245,83 @@
               <th>類型</th>
               <th>期別</th>
               <th>附件檔名</th>
+              <th class="num">應繳金額 / 截止日</th>
               <th>上次對帳狀態</th>
-              <th style="text-align:right">執行</th>
+              <th style="text-align:right">執行 ＆ 核對</th>
             </tr>
           </thead>
           <tbody id="stmtsTbody">
-            <tr><td colspan="6" class="hint">正在從 Gmail 讀取近期對帳單…</td></tr>
+            <tr><td colspan="7" class="hint">正在從 Gmail 讀取近期對帳單…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card" id="stmtReviewCard" style="display:none;">
+      <div class="card-head">
+        <div>
+          <h2 id="stmtReviewTitle">💳 帳單對帳明細 ＆ 繳款核對</h2>
+          <div class="hint" id="stmtReviewSub">檢視整張帳單應繳金額，並針對「需確認」與「未匹配」明細直接綁定帳目、轉記帳或忽略</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button id="btnRerunReconcile" class="small primary" title="同步最新帳本後，針對尚未匹配的明細重新配對（不會重複匯入）">🔁 重新配對</button>
+          <button id="btnFetchBilling" class="small amber" style="display:none;">💰 讀取 PDF 應繳總額</button>
+          <button id="btnReloadReview" class="small">🔄 重新載入明細</button>
+          <button id="btnCloseReview" class="small">✖ 關閉</button>
+        </div>
+      </div>
+      <div id="stmtBillingSummary"></div>
+      <div id="stmtReviewTabs" class="tab-bar"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>消費日</th>
+              <th>狀態</th>
+              <th>消費明細</th>
+              <th>卡別</th>
+              <th class="num">金額</th>
+              <th>核對 ＆ 操作（綁定／轉記帳／忽略）</th>
+            </tr>
+          </thead>
+          <tbody id="stmtReviewTbody">
+            <tr><td colspan="6" class="hint">載入中…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card" id="ccHistoryCard">
+      <div class="card-head">
+        <div>
+          <h2>📚 各期信用卡帳單查詢 ＆ 重新配對 <span id="histCount" class="tag sky">0</span></h2>
+          <div class="hint">可依期別或銀行查詢歷次已匯入／對帳的信用卡帳單，隨時查看整張應繳金額、明細，或調整帳本後一鍵「🔁 重新配對」</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select id="histPeriodSelect" style="padding:6px 10px;font-size:13px;">
+            <option value="">全部期別</option>
+          </select>
+          <select id="histBankSelect" style="padding:6px 10px;font-size:13px;">
+            <option value="">全部銀行</option>
+          </select>
+          <button id="btnReloadHistory" class="small">🔄 重新整理</button>
+        </div>
+      </div>
+      <div id="histSummaryBar" class="hint" style="margin-bottom:10px;"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>期別</th>
+              <th>銀行</th>
+              <th>帳單標題 ＆ ID</th>
+              <th class="num">應繳金額 / 截止日</th>
+              <th>對帳狀態</th>
+              <th style="text-align:right">查詢 ＆ 重新配對</th>
+            </tr>
+          </thead>
+          <tbody id="histTbody">
+            <tr><td colspan="6" class="hint">載入歷期信用卡帳單中…</td></tr>
           </tbody>
         </table>
       </div>
@@ -221,16 +332,34 @@
 
   <script>
     let ACCOUNTS = [];
+    let CATEGORIES = [];
+    let NECESSITIES = ['必要日常支出', '想吃想買但合理', '療癒性支出', '衝動購物（提醒）', 'N/A'];
+    let PROJECTS = ['日常', '社團'];
     const MODE_DATA = {};
+    const SELECTED_PAY = {};
+    const SELECTED_MODE = {};
+    const CHECKED_CANDS = new Set();
+
+    let ACTIVE_REVIEW = null; // current statement details object
+    let ACTIVE_REVIEW_TAB = 'actionable'; // 'actionable' | 'all' | 'matched' | 'ignored'
+    const OPEN_BOOK_FORMS = new Set(); // line_page_id with expanded inline booking form
+    const BOOK_FORM_DRAFTS = {}; // line_page_id -> { item, tx, pay, cat, nec }
+    const RECENT_STATEMENTS_BY_KEY = {}; // statement_id -> metadata object
+
     function showToast(msg) {
       const el = document.getElementById('toast');
       el.textContent = msg;
       el.style.display = 'block';
       clearTimeout(el._t);
-      el._t = setTimeout(() => { el.style.display = 'none'; }, 3500);
+      el._t = setTimeout(() => { el.style.display = 'none'; }, 3800);
     }
     function esc(s) {
       return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    function fmtTwd(n) {
+      if (n === null || n === undefined || Number.isNaN(Number(n))) return '—';
+      const val = Math.round(Number(n));
+      return (val < 0 ? '-NT$' : 'NT$') + Math.abs(val).toLocaleString();
     }
     function parseModes(entriesJson) {
       if (!entriesJson) return null;
@@ -245,7 +374,7 @@
       if (!data || !data.modes) return '';
       MODE_DATA[cid] = data;
       const m = data.modes;
-      const def = data.default_mode || 'per_item';
+      const def = SELECTED_MODE[cid] || data.default_mode || 'per_item';
       const opts = [
         ['per_item', `📋 逐項拆帳 (${(m.per_item || []).length}筆)`],
         ['by_category', `🗂️ 依分類整併 (${(m.by_category || []).length}筆)`],
@@ -262,6 +391,7 @@
       return rows.map(r => `${r['品項']} ${Number(r['原幣金額']).toLocaleString()}（${r['分類']}）`).join(' ｜ ');
     }
     window.syncModeSelect = function(cid, val) {
+      SELECTED_MODE[cid] = val;
       const preview = renderModePreview(cid, val);
       for (const p of ['inv', 'cand']) {
         const sel = document.getElementById(`${p}-mode-${cid}`);
@@ -271,6 +401,7 @@
       }
     };
     function getSelectedMode(cid, preferredPrefix) {
+      if (SELECTED_MODE[cid]) return SELECTED_MODE[cid];
       for (const p of [preferredPrefix, 'cand', 'inv']) {
         const el = document.getElementById(`${p}-mode-${cid}`);
         if (el && el.value) return el.value;
@@ -278,7 +409,7 @@
       return '';
     }
     function buildPaySelect(cid, currentPay, prefix) {
-      const cur = (currentPay || 'N/A').trim();
+      const cur = (SELECTED_PAY[cid] || currentPay || 'N/A').trim();
       const warnStyle = (!cur || cur === 'N/A') ? 'border-color:var(--amber);color:var(--amber);' : '';
       const opts = ['N/A', ...ACCOUNTS.filter(a => a !== 'N/A')];
       if (cur && !opts.includes(cur)) opts.push(cur);
@@ -287,6 +418,7 @@
         `</select>`;
     }
     window.syncPaySelect = function(cid, val) {
+      SELECTED_PAY[cid] = val;
       for (const p of ['inv', 'cand']) {
         const el = document.getElementById(`${p}-pay-${cid}`);
         if (el) {
@@ -297,18 +429,55 @@
       }
     };
     function getSelectedPay(cid, preferredPrefix) {
+      if (SELECTED_PAY[cid]) return SELECTED_PAY[cid];
       for (const p of [preferredPrefix, 'cand', 'inv']) {
         const el = document.getElementById(`${p}-pay-${cid}`);
         if (el && el.value) return el.value;
       }
       return '';
     }
+    function markCandidateResolvedInUI(cid, resolution) {
+      delete SELECTED_PAY[cid];
+      delete SELECTED_MODE[cid];
+      CHECKED_CANDS.delete(Number(cid));
+
+      // 1) Surgically update Layer 1 cell in-place (no table refresh, preserves scroll & all other selections!)
+      document.querySelectorAll(`[data-inv-cand-id="${cid}"]`).forEach(td => {
+        td.removeAttribute('data-inv-cand-id');
+        if (resolution === 'ignored') {
+          td.innerHTML = '<span class="tag muted">🗑️ 已忽略</span>';
+        } else {
+          td.innerHTML = '<span class="tag emerald">✅ 已補記</span><div class="hint">已寫入 Notion</div>';
+        }
+      });
+
+      // 2) Surgically remove Layer 2 row & update count without rebuilding remaining rows
+      const row = document.getElementById(`cand-row-${cid}`);
+      if (row) row.remove();
+      const remaining = document.querySelectorAll('#candsTbody tr[id^="cand-row-"]').length;
+      document.getElementById('candCount').textContent = remaining;
+      if (remaining === 0) {
+        const tb = document.getElementById('candsTbody');
+        if (tb) tb.innerHTML = '<tr><td colspan="8" class="hint">🎉 目前沒有待確認的漏記項目！</td></tr>';
+      }
+      syncSelectAllCheckbox();
+    }
+    function syncSelectAllCheckbox() {
+      const chkAll = document.getElementById('chkAllCands');
+      if (!chkAll) return;
+      const boxes = Array.from(document.querySelectorAll('.cand-chk'));
+      chkAll.checked = boxes.length > 0 && boxes.every(x => x.checked);
+    }
     async function loadAccountOptions() {
       try {
         const res = await fetch('/api/settings/options').then(r => r.json());
         ACCOUNTS = res.accounts || [];
+        CATEGORIES = res.categories || [];
+        if (Array.isArray(res.necessities) && res.necessities.length) NECESSITIES = res.necessities;
+        if (Array.isArray(res.projects) && res.projects.length) PROJECTS = res.projects;
       } catch (e) {
         ACCOUNTS = ['現金', 'Line Pay', '台新狗卡', '富邦 Costco', '大戶信用卡', 'FlyGo 信用卡', '華南紅', '聯邦綠卡', '星展永續卡', '合庫'];
+        CATEGORIES = ['家庭/雜項', '飲食/外食', '交通/大眾運輸', '購物/日用品', '個人/其他'];
       }
     }
 
@@ -317,8 +486,13 @@
       const list = res.candidates || [];
       document.getElementById('candCount').textContent = list.length;
       const tb = document.getElementById('candsTbody');
+      const liveIds = new Set(list.map(c => Number(c.id)));
+      for (const id of Array.from(CHECKED_CANDS)) {
+        if (!liveIds.has(id)) CHECKED_CANDS.delete(id);
+      }
       if (!list.length) {
         tb.innerHTML = '<tr><td colspan="8" class="hint">🎉 目前沒有待確認的漏記項目！</td></tr>';
+        syncSelectAllCheckbox();
         return;
       }
       tb.innerHTML = list.map(c => {
@@ -332,14 +506,16 @@
           ? `${esc(c.payment_method)} → ${esc(c.target_account)}`
           : buildPaySelect(c.id, c.payment_method, 'cand');
         const modeHtml = buildModeSelect(c.id, c.entries_json, 'cand');
-        const initPreview = MODE_DATA[c.id] ? renderModePreview(c.id, MODE_DATA[c.id].default_mode || 'per_item') : (c.detail || '');
+        const activeMode = SELECTED_MODE[c.id] || (MODE_DATA[c.id] && MODE_DATA[c.id].default_mode) || 'per_item';
+        const initPreview = MODE_DATA[c.id] ? renderModePreview(c.id, activeMode) : (c.detail || '');
         const dtLabel = c.time ? `${esc(c.date)} <span class="hint">${esc(c.time)}</span>` : esc(c.date);
         const amt = c.currency && c.currency !== 'TWD'
           ? `${esc(c.currency)} ${Number(c.original_amount).toLocaleString()} (≈NT$${Math.round(c.twd_estimate || 0).toLocaleString()})`
           : `NT$${Math.round(c.original_amount || 0).toLocaleString()}`;
+        const checkedAttr = CHECKED_CANDS.has(Number(c.id)) ? 'checked' : '';
         return `
           <tr id="cand-row-${c.id}">
-            <td><input type="checkbox" class="cand-chk" value="${c.id}" /></td>
+            <td><input type="checkbox" class="cand-chk" value="${c.id}" ${checkedAttr} onchange="toggleCandCheck(${c.id}, this.checked)" /></td>
             <td style="white-space:nowrap;">${dtLabel}</td>
             <td>${srcTag}</td>
             <td>
@@ -356,9 +532,14 @@
             </td>
           </tr>`;
       }).join('');
-      const chkAll = document.getElementById('chkAllCands');
-      if (chkAll) chkAll.checked = false;
+      syncSelectAllCheckbox();
     }
+
+    window.toggleCandCheck = function(cid, checked) {
+      if (checked) CHECKED_CANDS.add(Number(cid));
+      else CHECKED_CANDS.delete(Number(cid));
+      syncSelectAllCheckbox();
+    };
 
     window.bookCand = async function(cid, btn, prefix = 'cand') {
       const pay = getSelectedPay(cid, prefix);
@@ -366,6 +547,7 @@
       if (pay === 'N/A') {
         if (!confirm('付款方式目前為 N/A（尚未選擇），確定直接入帳嗎？')) return;
       }
+      const origText = btn.textContent;
       btn.disabled = true;
       btn.textContent = '寫入中…';
       try {
@@ -379,24 +561,47 @@
         });
         const res = await resp.json();
         showToast(res.message || (resp.ok ? '✅ 已入帳' : '❌ 失敗'));
-        if (resp.ok) await Promise.all([loadCandidates(), loadInvoices()]);
-        else { btn.disabled = false; btn.textContent = '✅ 入帳'; }
+        if (resp.ok) {
+          markCandidateResolvedInUI(cid, 'booked');
+        } else {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
       } catch (e) {
         showToast('❌ ' + e.message);
-        btn.disabled = false; btn.textContent = '✅ 入帳';
+        btn.disabled = false;
+        btn.textContent = origText;
       }
     };
 
     window.ignoreCand = async function(cid, btn) {
+      const origText = btn.textContent;
       btn.disabled = true;
-      const resp = await fetch('/api/candidates/' + cid + '/ignore', { method: 'POST' });
-      const res = await resp.json();
-      showToast(res.message || '已忽略');
-      await Promise.all([loadCandidates(), loadInvoices()]);
+      btn.textContent = '忽略中…';
+      try {
+        const resp = await fetch('/api/candidates/' + cid + '/ignore', { method: 'POST' });
+        const res = await resp.json();
+        showToast(res.message || '已忽略');
+        if (resp.ok) {
+          markCandidateResolvedInUI(cid, 'ignored');
+        } else {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
+      } catch (e) {
+        showToast('❌ ' + e.message);
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
     };
 
     document.getElementById('chkAllCands').addEventListener('change', (ev) => {
-      document.querySelectorAll('.cand-chk').forEach(x => { x.checked = ev.target.checked; });
+      document.querySelectorAll('.cand-chk').forEach(x => {
+        x.checked = ev.target.checked;
+        const cid = Number(x.value);
+        if (ev.target.checked) CHECKED_CANDS.add(cid);
+        else CHECKED_CANDS.delete(cid);
+      });
     });
 
     document.getElementById('btnBatchBook').addEventListener('click', async () => {
@@ -422,8 +627,12 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
           });
-          if (resp.ok) okCount++;
-          else failCount++;
+          if (resp.ok) {
+            okCount++;
+            markCandidateResolvedInUI(cid, 'booked');
+          } else {
+            failCount++;
+          }
         } catch (e) {
           failCount++;
         }
@@ -431,18 +640,47 @@
       btn.disabled = false;
       btn.textContent = '✅ 批次入帳所選';
       showToast(`✅ 批次入帳完成：成功 ${okCount} 筆` + (failCount ? `，失敗 ${failCount} 筆` : ''));
-      await Promise.all([loadCandidates(), loadInvoices()]);
     });
+
+    function formatBillingCell(s) {
+      if (s.kind !== 'credit_card') return '<span class="hint">—</span>';
+      const summ = (s.run && s.run.summary) || {};
+      const bs = summ.billing_summary || {};
+      const ct = summ.computed_totals || {};
+      if (bs.total_due !== undefined && bs.total_due !== null) {
+        const dueHint = bs.due_date ? `<div class="hint">截止 ${esc(bs.due_date)}</div>` : '';
+        return `<strong style="color:var(--sky);font-size:14.5px;">${fmtTwd(bs.total_due)}</strong>${dueHint}`;
+      }
+      if (ct.net_lines_total !== undefined && ct.net_lines_total !== null) {
+        return `<strong>${fmtTwd(ct.net_lines_total)}</strong><div class="hint">明細淨額（點核對可讀應繳總額）</div>`;
+      }
+      return '<span class="hint">—</span>';
+    }
+
+    function formatRunStatusCell(s) {
+      const hasNotion = Array.isArray(s.notion_existing) && s.notion_existing.length > 0;
+      if (s.run) {
+        const amb = Number(s.run.ambiguous || 0);
+        const unm = Number(s.run.unmatched || 0);
+        const ambHtml = amb > 0 ? `<span class="tag amber">需確認 ${amb}</span>` : `需確認 0`;
+        const unmHtml = unm > 0 ? `<span class="tag rose">未匹配 ${unm}</span>` : `未匹配 0`;
+        return `<span class="tag emerald">已跑</span> <span class="hint">總計 ${s.run.lines_total}｜匹配 ${s.run.matched}｜</span>${ambHtml} <span class="hint">｜</span>${unmHtml}`;
+      }
+      if (hasNotion) {
+        return `<span class="tag amber">📌 Notion 已有紀錄</span> <span class="hint">${esc(s.notion_existing[0].statement_id || s.notion_existing[0].title)}</span>`;
+      }
+      return '<span class="tag muted">尚未執行</span>';
+    }
 
     async function loadStatements() {
       const days = document.getElementById('daysSelect').value;
       const tb = document.getElementById('stmtsTbody');
-      tb.innerHTML = '<tr><td colspan="6" class="hint">正在查詢 Gmail 對帳單（約 3~5 秒）…</td></tr>';
+      tb.innerHTML = '<tr><td colspan="7" class="hint">正在查詢 Gmail 對帳單（約 3~5 秒）…</td></tr>';
       try {
         const res = await fetch('/api/statements/recent?days=' + encodeURIComponent(days)).then(r => r.json());
         const list = res.statements || [];
         if (!list.length) {
-          tb.innerHTML = '<tr><td colspan="6" class="hint">近 ' + esc(days) + ' 天內找不到啟用中的銀行／信用卡帳單 PDF。</td></tr>';
+          tb.innerHTML = '<tr><td colspan="7" class="hint">近 ' + esc(days) + ' 天內找不到啟用中的銀行／信用卡帳單 PDF。</td></tr>';
           return;
         }
         tb.innerHTML = list.map(s => {
@@ -450,26 +688,39 @@
             ? '<span class="tag sky">信用卡 /cc</span>'
             : '<span class="tag emerald">銀行綜合帳單</span>';
           const hasNotion = Array.isArray(s.notion_existing) && s.notion_existing.length > 0;
-          const runHtml = s.run
-            ? `<span class="tag emerald">已跑</span> <span class="hint">總計 ${s.run.lines_total}｜匹配 ${s.run.matched}｜未匹配 ${s.run.unmatched}</span>`
-            : (hasNotion
-              ? `<span class="tag amber">📌 Notion 已有紀錄</span> <span class="hint">${esc(s.notion_existing[0].statement_id || s.notion_existing[0].title)}</span>`
-              : '<span class="tag muted">尚未執行</span>');
+          const reviewStmtId = (s.run && s.run.statement_id)
+            || (hasNotion && s.notion_existing[0].statement_id)
+            || '';
+          if (reviewStmtId) {
+            RECENT_STATEMENTS_BY_KEY[reviewStmtId] = {
+              sourceId: s.source_id,
+              messageId: s.message_id,
+              label: s.label,
+              period: s.period,
+              filename: s.filename,
+            };
+          }
+          const needsAttention = s.run && ((Number(s.run.ambiguous || 0) + Number(s.run.unmatched || 0)) > 0);
+          const reviewBtn = (s.kind === 'credit_card' && reviewStmtId)
+            ? `<button class="small ${needsAttention ? 'amber' : ''}" onclick="openStatementReviewByKey('${esc(reviewStmtId)}')">🔍 核對明細</button> `
+            : '';
           const btnText = s.kind === 'credit_card' ? '⚡ 解密並跑 /cc 對帳' : '🔍 解密並掃描補漏';
           return `
-            <tr>
+            <tr data-stmt-id="${esc(reviewStmtId)}">
               <td><strong>${esc(s.label)}</strong><div class="hint">${esc(s.email_date)}</div></td>
               <td>${kindTag}</td>
               <td><strong>${esc(s.period)}</strong></td>
               <td>${esc(s.filename)}<div class="hint">${Math.round((s.size || 0) / 1024)} KB</div></td>
-              <td>${runHtml}</td>
+              <td class="num" data-stmt-billing="${esc(reviewStmtId)}">${formatBillingCell(s)}</td>
+              <td data-stmt-status="${esc(reviewStmtId)}">${formatRunStatusCell(s)}</td>
               <td style="text-align:right;white-space:nowrap;">
-                <button class="small ${hasNotion ? '' : 'primary'}" onclick="runStatement('${esc(s.source_id)}', '${esc(s.message_id)}', this, false)">${btnText}</button>
+                ${reviewBtn}
+                <button class="small ${(hasNotion || s.run) ? '' : 'primary'}" onclick="runStatement('${esc(s.source_id)}', '${esc(s.message_id)}', this, false)">${btnText}</button>
               </td>
             </tr>`;
         }).join('');
       } catch (e) {
-        tb.innerHTML = `<tr><td colspan="6" class="hint" style="color:var(--rose)">讀取失敗：${esc(e.message)}</td></tr>`;
+        tb.innerHTML = `<tr><td colspan="7" class="hint" style="color:var(--rose)">讀取失敗：${esc(e.message)}</td></tr>`;
       }
     }
 
@@ -495,22 +746,49 @@
         const res = await resp.json();
         if (resp.ok && res.status === 'already_exists') {
           banner.className = 'banner err';
-          banner.textContent = res.message || '⚠️ Notion 已有該期帳單紀錄，已略過重複匯入。';
+          const existingId = (res.existing_statements && res.existing_statements[0] && res.existing_statements[0].statement_id) || '';
+          if (existingId) {
+            RECENT_STATEMENTS_BY_KEY[existingId] = {
+              sourceId,
+              messageId,
+              period: res.period || '',
+              filename: res.filename || '',
+            };
+          }
+          banner.innerHTML = `${esc(res.message || '⚠️ Notion 已有該期帳單紀錄，已略過重複匯入。')}` +
+            (existingId ? `<div style="margin-top:8px;"><button class="small amber" onclick="openStatementReviewByKey('${esc(existingId)}')">🔍 直接開啟既有帳單核對明細</button></div>` : '');
           btn.disabled = false;
           btn.textContent = orig;
-          if (confirm((res.message || 'Notion 已有此期帳單紀錄') + '\n\n確定要「強制重新匯入」嗎？（建議先確認 Notion 不會重複）')) {
+          if (confirm((res.message || 'Notion 已有此期帳單紀錄') + '\n\n按「取消」可直接點上方按鈕核對既有明細；按「確定」才會強制重新匯入。')) {
             return window.runStatement(sourceId, messageId, btn, true);
           }
           return;
         }
         if (resp.ok && res.status === 'ok') {
+          const bs = res.billing_summary || {};
+          const ct = res.computed_totals || {};
+          let amtLine = '';
+          if (bs.total_due !== undefined && bs.total_due !== null) {
+            amtLine = `• 本期應繳總額：${fmtTwd(bs.total_due)}` + (bs.due_date ? `（繳款截止：${bs.due_date}）` : '') + '\n';
+          } else if (ct.net_lines_total !== undefined && ct.net_lines_total !== null) {
+            amtLine = `• 明細淨額合計：${fmtTwd(ct.net_lines_total)}\n`;
+          }
           banner.className = 'banner';
           banner.textContent =
             `✅ ${res.bank} ${res.period}（${res.filename}）處理完成！\n` +
+            amtLine +
             `• 抽出明細：${res.lines_total} 筆｜已匹配：${res.matched} 筆｜需確認：${res.ambiguous} 筆｜未匹配：${res.unmatched} 筆\n` +
             `• 新增待補記候選：${res.candidates_created} 筆`;
           showToast('✅ 對帳完成');
-          await Promise.all([loadCandidates(), loadStatements()]);
+          await Promise.all([loadCandidates(), loadStatements(), loadCreditCardHistory()]);
+          if (res.statement_id && !String(res.statement_id).startsWith('bank-')) {
+            await openStatementReview(res.statement_id, {
+              sourceId,
+              messageId,
+              period: res.period,
+              filename: res.filename,
+            });
+          }
         } else {
           banner.className = 'banner err';
           banner.textContent = '❌ 處理失敗：' + (res.message || res.error || '未知錯誤');
@@ -525,7 +803,722 @@
       }
     };
 
+    // ------------------------------------------------------------------
+    // Credit Card Statement Reconciliation Review Panel
+    // ------------------------------------------------------------------
+
+    window.openStatementReviewByKey = function(statementId) {
+      const meta = RECENT_STATEMENTS_BY_KEY[statementId] || {};
+      return window.openStatementReview(statementId, meta);
+    };
+
+    function snapshotOpenBookFormDrafts() {
+      for (const pid of OPEN_BOOK_FORMS) {
+        const itemEl = document.getElementById(`sb-item-${pid}`);
+        if (!itemEl) continue;
+        BOOK_FORM_DRAFTS[pid] = {
+          item: itemEl.value,
+          tx: document.getElementById(`sb-tx-${pid}`)?.value,
+          pay: document.getElementById(`sb-pay-${pid}`)?.value,
+          cat: document.getElementById(`sb-cat-${pid}`)?.value,
+          nec: document.getElementById(`sb-nec-${pid}`)?.value,
+        };
+      }
+    }
+
+    window.openStatementReview = async function(statementId, opts = {}) {
+      const card = document.getElementById('stmtReviewCard');
+      card.style.display = 'block';
+      document.getElementById('stmtReviewTitle').textContent = `💳 帳單核對：${opts.label || opts.period || statementId}`;
+      document.getElementById('stmtBillingSummary').innerHTML = '';
+      document.getElementById('stmtReviewTabs').innerHTML = '';
+      document.getElementById('stmtReviewTbody').innerHTML = '<tr><td colspan="6" class="hint">⏳ 正在從 Notion 讀取對帳明細與帳本候選…</td></tr>';
+      card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+
+      const params = new URLSearchParams();
+      if (opts.sourceId) params.set('source_id', opts.sourceId);
+      if (opts.messageId) params.set('message_id', opts.messageId);
+      if (opts.fetchBilling) params.set('fetch_billing', '1');
+
+      try {
+        const res = await fetch(`/api/statements/${encodeURIComponent(statementId)}/details?${params.toString()}`).then(r => r.json());
+        if (res.status !== 'ok') {
+          document.getElementById('stmtReviewTbody').innerHTML = `<tr><td colspan="6" class="hint" style="color:var(--rose)">❌ 讀取失敗：${esc(res.message || '未知錯誤')}</td></tr>`;
+          return;
+        }
+        ACTIVE_REVIEW = res;
+        ACTIVE_REVIEW._meta = opts;
+        OPEN_BOOK_FORMS.clear();
+        const actionableCount = (res.counts.ambiguous || 0) + (res.counts.unmatched || 0);
+        ACTIVE_REVIEW_TAB = actionableCount > 0 ? 'actionable' : 'all';
+        renderStatementReview();
+        updateStatementRowFromReview(res);
+        if (opts.fetchBilling && res.billing_summary && res.billing_summary.total_due != null) {
+          showToast(`✅ 已讀取本期應繳總額：${fmtTwd(res.billing_summary.total_due)}`);
+        } else if (opts.fetchBilling && res.billing_warning) {
+          showToast('⚠️ 無法讀取 PDF 應繳總額：' + res.billing_warning);
+        }
+      } catch (e) {
+        document.getElementById('stmtReviewTbody').innerHTML = `<tr><td colspan="6" class="hint" style="color:var(--rose)">❌ 讀取失敗：${esc(e.message)}</td></tr>`;
+      }
+    };
+
+    function updateStatementRowFromReview(detail) {
+      if (!detail || !detail.statement_id) return;
+      const sid = detail.statement_id;
+      const billingTd = document.querySelectorAll(`[data-stmt-billing="${CSS.escape(sid)}"]`);
+      billingTd.forEach(td => {
+        const bs = detail.billing_summary || {};
+        const ct = detail.computed_totals || {};
+        if (bs.total_due !== undefined && bs.total_due !== null) {
+          td.innerHTML = `<strong style="color:var(--sky);font-size:14.5px;">${fmtTwd(bs.total_due)}</strong>` +
+            (bs.due_date ? `<div class="hint">截止 ${esc(bs.due_date)}</div>` : '');
+        } else if (ct.net_lines_total !== undefined && ct.net_lines_total !== null) {
+          td.innerHTML = `<strong>${fmtTwd(ct.net_lines_total)}</strong><div class="hint">明細淨額</div>`;
+        }
+      });
+      const statusTds = document.querySelectorAll(`[data-stmt-status="${CSS.escape(sid)}"]`);
+      statusTds.forEach(td => {
+        if (detail.counts) {
+          const c = detail.counts;
+          const ambHtml = c.ambiguous > 0 ? `<span class="tag amber">需確認 ${c.ambiguous}</span>` : '需確認 0';
+          const unmHtml = c.unmatched > 0 ? `<span class="tag rose">未匹配 ${c.unmatched}</span>` : '未匹配 0';
+          td.innerHTML = `<span class="tag emerald">已對帳</span> <span class="hint">總計 ${c.lines_total}｜匹配 ${c.matched}｜</span>${ambHtml} <span class="hint">｜</span>${unmHtml}`;
+        }
+      });
+    }
+
+    function recomputeActiveReviewCounts() {
+      if (!ACTIVE_REVIEW) return;
+      const lines = ACTIVE_REVIEW.lines || [];
+      let matched = 0, ambiguous = 0, unmatched = 0, ignored = 0;
+      for (const ln of lines) {
+        if (ln.status === 'matched') matched++;
+        else if (ln.status === 'unmatched') unmatched++;
+        else if (ln.status === 'ignored' || !ln.status) ignored++;
+        else ambiguous++;
+      }
+      ACTIVE_REVIEW.counts = { lines_total: lines.length, matched, ambiguous, unmatched, ignored };
+    }
+
+    function renderStatementReview() {
+      if (!ACTIVE_REVIEW) return;
+      snapshotOpenBookFormDrafts();
+      const d = ACTIVE_REVIEW;
+      const c = d.counts || { lines_total: 0, matched: 0, ambiguous: 0, unmatched: 0, ignored: 0 };
+      const bs = d.billing_summary || {};
+      const ct = d.computed_totals || {};
+
+      const titleBank = d.bank || (d._meta && d._meta.label) || '';
+      const titlePeriod = d.period || (d._meta && d._meta.period) || '';
+      document.getElementById('stmtReviewTitle').textContent = `💳 帳單對帳明細：${titleBank} ${titlePeriod}`.trim();
+      document.getElementById('stmtReviewSub').textContent =
+        `${d.filename || ''}（帳單ID：${d.statement_id}）`;
+
+      // Show "Read PDF Total Due" button if total_due missing and source/message available
+      const btnFetch = document.getElementById('btnFetchBilling');
+      const canFetchPdf = Boolean((d.source_id || (d._meta && d._meta.sourceId)) && (d.message_id || (d._meta && d._meta.messageId)));
+      btnFetch.style.display = (bs.total_due == null && canFetchPdf) ? 'inline-block' : 'none';
+
+      // Billing KPI strip
+      const hasTotalDue = bs.total_due !== undefined && bs.total_due !== null;
+      const dueMain = hasTotalDue ? fmtTwd(bs.total_due) : fmtTwd(ct.net_lines_total);
+      const dueLabel = hasTotalDue ? '💰 本期應繳總額（繳款金額）' : '💰 明細淨額合計（尚未讀表頭應繳額）';
+      const subParts = [];
+      if (bs.minimum_payment != null) subParts.push(`最低應繳 ${fmtTwd(bs.minimum_payment)}`);
+      if (bs.previous_balance != null) subParts.push(`上期應繳 ${fmtTwd(bs.previous_balance)}`);
+      if (bs.payment_received != null) subParts.push(`已繳 ${fmtTwd(bs.payment_received)}`);
+      const dueDateVal = bs.due_date || '—';
+      const stmtDateSub = bs.statement_date ? `結帳日：${bs.statement_date}` : (hasTotalDue ? '來自帳單 PDF 表頭' : '點右上「讀取 PDF 應繳總額」取得截止日');
+
+      document.getElementById('stmtBillingSummary').innerHTML = `
+        <div class="kpi-grid">
+          <div class="kpi-box highlight">
+            <div class="kpi-label">${dueLabel}</div>
+            <div class="kpi-val" style="color:var(--sky);">${dueMain}</div>
+            <div class="kpi-sub">${esc(subParts.join(' ｜ ') || (hasTotalDue ? '直接以此金額繳款' : '消費扣除回饋/退款淨額'))}</div>
+          </div>
+          <div class="kpi-box">
+            <div class="kpi-label">📅 繳款截止日</div>
+            <div class="kpi-val">${esc(dueDateVal)}</div>
+            <div class="kpi-sub">${esc(stmtDateSub)}</div>
+          </div>
+          <div class="kpi-box">
+            <div class="kpi-label">🧾 明細金額加總</div>
+            <div class="kpi-val">${fmtTwd(ct.net_lines_total)}</div>
+            <div class="kpi-sub">消費 ${fmtTwd(ct.charges_total)} ｜ 退款/折抵 ${fmtTwd(ct.credits_total)}${ct.payment_ack_total ? ` ｜ 上期繳款 ${fmtTwd(ct.payment_ack_total)}` : ''}</div>
+          </div>
+          <div class="kpi-box">
+            <div class="kpi-label">✅ 對帳進度（共 ${c.lines_total} 筆）</div>
+            <div class="kpi-val" style="font-size:15.5px;margin-top:6px;">
+              <span class="tag emerald">已匹配 ${c.matched}</span>
+              <span class="tag ${c.ambiguous > 0 ? 'amber' : 'muted'}">需確認 ${c.ambiguous}</span>
+              <span class="tag ${c.unmatched > 0 ? 'rose' : 'muted'}">未匹配 ${c.unmatched}</span>
+              <span class="tag muted">忽略 ${c.ignored}</span>
+            </div>
+          </div>
+        </div>`;
+
+      // Tabs
+      const actionableCnt = (c.ambiguous || 0) + (c.unmatched || 0);
+      const tabs = [
+        ['actionable', `⚠️ 需核對 (${actionableCnt})`],
+        ['all', `📋 全部明細 (${c.lines_total})`],
+        ['matched', `✅ 已匹配 (${c.matched})`],
+        ['ignored', `🗑️ 已忽略 (${c.ignored})`],
+      ];
+      document.getElementById('stmtReviewTabs').innerHTML = tabs.map(([key, lbl]) =>
+        `<button class="tab-btn ${ACTIVE_REVIEW_TAB === key ? 'active' : ''}" onclick="switchReviewTab('${key}')">${lbl}</button>`
+      ).join('');
+
+      // Filter rows
+      const allLines = d.lines || [];
+      const visible = allLines.filter(ln => {
+        if (ACTIVE_REVIEW_TAB === 'actionable') return ln.status === 'proposed' || ln.status === 'unmatched';
+        if (ACTIVE_REVIEW_TAB === 'matched') return ln.status === 'matched';
+        if (ACTIVE_REVIEW_TAB === 'ignored') return ln.status === 'ignored' || !ln.status;
+        return true;
+      });
+
+      const tb = document.getElementById('stmtReviewTbody');
+      if (!visible.length) {
+        const emptyMsg = ACTIVE_REVIEW_TAB === 'actionable'
+          ? '🎉 太棒了！這張帳單目前沒有「需確認」或「未匹配」的明細。'
+          : '此分類沒有明細項目。';
+        tb.innerHTML = `<tr><td colspan="6" class="hint">${emptyMsg}</td></tr>`;
+        return;
+      }
+
+      tb.innerHTML = visible.map(ln => renderStatementLineRow(ln)).join('');
+    }
+
+    window.switchReviewTab = function(tabKey) {
+      ACTIVE_REVIEW_TAB = tabKey;
+      renderStatementReview();
+    };
+
+    function renderStatementLineRow(ln) {
+      const pid = ln.page_id;
+      let statusBadge = '<span class="tag muted">未分類</span>';
+      if (ln.status === 'matched') statusBadge = '<span class="tag emerald">✅ 已匹配</span>';
+      else if (ln.status === 'proposed') statusBadge = '<span class="tag amber">⚠️ 需確認</span>';
+      else if (ln.status === 'unmatched') statusBadge = '<span class="tag rose">❓ 未匹配</span>';
+      else if (ln.status === 'ignored') statusBadge = '<span class="tag muted">🗑️ 已忽略</span>';
+      if (ln.is_fee) statusBadge += ' <span class="tag sky">手續費</span>';
+
+      const amtHtml = (ln.currency && ln.currency !== 'TWD' && ln.foreign_amount != null)
+        ? `<strong>${fmtTwd(ln.twd_amount)}</strong><div class="hint">${esc(ln.currency)} ${Number(ln.foreign_amount).toLocaleString()}</div>`
+        : `<strong>${fmtTwd(ln.twd_amount)}</strong>`;
+
+      const dateHtml = `${esc(ln.date || '—')}` + (ln.post_date && ln.post_date !== ln.date ? `<div class="hint">入帳 ${esc(ln.post_date)}</div>` : '');
+      const invHtml = ln.invoice_brief ? `<div class="hint" style="color:var(--emerald);margin-top:3px;">🧾 發票明細：${esc(ln.invoice_brief)}</div>` : '';
+
+      let actionHtml = '';
+      if (ln.status === 'matched') {
+        const linked = ln.linked_ledgers || [];
+        if (linked.length) {
+          actionHtml = linked.map(l =>
+            `<div class="hint">🔗 ${esc(l.date)} <strong>${esc(l.item)}</strong> ${fmtTwd(l.twd_amount)}（${esc(l.payment_method)} · ${esc(l.category)}）</div>`
+          ).join('');
+        } else {
+          actionHtml = '<span class="hint">✅ 已於 Notion 對應帳目</span>';
+        }
+      } else if (ln.status === 'ignored') {
+        actionHtml = `
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <span class="hint">已標記忽略（不計入漏記）</span>
+            <button class="small" onclick="reopenStmtLine('${esc(pid)}', this)">↩️ 恢復核對</button>
+          </div>`;
+      } else {
+        // proposed or unmatched: show suggested ledger matches + Book + Ignore
+        const suggs = ln.suggested_ledgers || [];
+        const suggHtml = suggs.length ? `
+          <div class="suggest-box">
+            <div class="hint" style="margin-bottom:4px;font-weight:600;color:var(--amber);">帳本疑似對應紀錄（點選直接綁定匹配）：</div>
+            ${suggs.map((sg, idx) => `
+              <div class="suggest-row">
+                <div>
+                  <span>${esc(sg.date)}</span> · <strong>${esc(sg.item)}</strong> ·
+                  <span>${sg.currency && sg.currency !== 'TWD' ? `${esc(sg.currency)} ${Number(sg.original_amount).toLocaleString()} (` + fmtTwd(sg.twd_amount) + ')' : fmtTwd(sg.twd_amount)}</span>
+                  <span class="tag muted">${esc(sg.payment_method)}</span>
+                  <span class="hint">${esc(sg.match_reason)}</span>
+                </div>
+                <button class="small primary" onclick="linkStmtLine('${esc(pid)}', ${idx}, this)">🔗 綁定此筆</button>
+              </div>
+            `).join('')}
+          </div>` : '';
+
+        const formOpen = OPEN_BOOK_FORMS.has(pid);
+        const draft = BOOK_FORM_DRAFTS[pid] || {};
+        const curItem = draft.item !== undefined ? draft.item : (ln.suggested_item || ln.description);
+        const curPay = draft.pay || ln.payment_method || (ACCOUNTS[0] || 'N/A');
+        const payOpts = ['N/A', ...ACCOUNTS.filter(a => a !== 'N/A')];
+        if (curPay && !payOpts.includes(curPay)) payOpts.push(curPay);
+        const curCat = draft.cat || ln.suggested_category || '家庭/雜項';
+        const catOpts = CATEGORIES.length ? [...CATEGORIES] : ['家庭/雜項', '飲食/外食', '個人/其他'];
+        if (curCat && !catOpts.includes(curCat)) catOpts.unshift(curCat);
+        const curTx = draft.tx || ln.suggested_tx_type || '支出';
+        const curNec = draft.nec || ln.suggested_necessity || '必要日常支出';
+
+        const bookFormHtml = formOpen ? `
+          <div class="inline-book-form" id="stmt-book-form-${esc(pid)}">
+            <input type="text" id="sb-item-${esc(pid)}" value="${esc(curItem)}" placeholder="品項名稱" style="min-width:170px;flex:1;" />
+            <select id="sb-tx-${esc(pid)}">
+              <option value="支出" ${curTx === '支出' ? 'selected' : ''}>支出</option>
+              <option value="收入" ${curTx === '收入' ? 'selected' : ''}>收入</option>
+            </select>
+            <select id="sb-pay-${esc(pid)}">
+              ${payOpts.map(v => `<option value="${esc(v)}" ${v === curPay ? 'selected' : ''}>${esc(v)}</option>`).join('')}
+            </select>
+            <select id="sb-cat-${esc(pid)}">
+              ${catOpts.map(v => `<option value="${esc(v)}" ${v === curCat ? 'selected' : ''}>${esc(v)}</option>`).join('')}
+            </select>
+            <select id="sb-nec-${esc(pid)}">
+              ${NECESSITIES.map(v => `<option value="${esc(v)}" ${v === curNec ? 'selected' : ''}>${esc(v)}</option>`).join('')}
+            </select>
+            <button class="small primary" onclick="submitBookStmtLine('${esc(pid)}', this)">✅ 確認轉記帳</button>
+            <button class="small" onclick="toggleBookStmtLine('${esc(pid)}')">取消</button>
+          </div>` : '';
+
+        actionHtml = `
+          ${suggHtml}
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <button class="small primary" onclick="toggleBookStmtLine('${esc(pid)}')">📝 ${formOpen ? '收合記帳表單' : '轉記帳'}</button>
+            <button class="small danger" onclick="ignoreStmtLine('${esc(pid)}', this)">🗑️ 忽略</button>
+          </div>
+          ${bookFormHtml}`;
+      }
+
+      return `
+        <tr id="stmt-line-${esc(pid)}">
+          <td style="white-space:nowrap;">${dateHtml}</td>
+          <td style="white-space:nowrap;">${statusBadge}</td>
+          <td><strong>${esc(ln.description)}</strong>${invHtml}</td>
+          <td style="white-space:nowrap;"><span class="tag muted">${esc(ln.payment_method || '—')}</span></td>
+          <td class="num">${amtHtml}</td>
+          <td style="min-width:320px;">${actionHtml}</td>
+        </tr>`;
+    }
+
+    function findActiveLine(pageId) {
+      if (!ACTIVE_REVIEW || !ACTIVE_REVIEW.lines) return null;
+      return ACTIVE_REVIEW.lines.find(x => x.page_id === pageId) || null;
+    }
+
+    window.toggleBookStmtLine = function(pageId) {
+      if (OPEN_BOOK_FORMS.has(pageId)) OPEN_BOOK_FORMS.delete(pageId);
+      else OPEN_BOOK_FORMS.add(pageId);
+      renderStatementReview();
+    };
+
+    window.linkStmtLine = async function(pageId, suggIdx, btn) {
+      const ln = findActiveLine(pageId);
+      if (!ln || !ln.suggested_ledgers || !ln.suggested_ledgers[suggIdx]) return;
+      const sg = ln.suggested_ledgers[suggIdx];
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '綁定中…';
+      try {
+        const resp = await fetch(`/api/statements/lines/${encodeURIComponent(pageId)}/link`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ledger_page_ids: sg.ledger_page_ids,
+            statement_id: ACTIVE_REVIEW.statement_id,
+            statement_page_id: ACTIVE_REVIEW.statement_page_id,
+            candidate_id: ln.candidate_id,
+          }),
+        });
+        const res = await resp.json();
+        showToast(res.message || (resp.ok ? '🔗 已綁定' : '❌ 綁定失敗'));
+        if (resp.ok) {
+          ln.status = 'matched';
+          ln.linked_ledger_ids = res.linked_ledger_ids || sg.ledger_page_ids;
+          ln.linked_ledgers = (res.linked_ledgers && res.linked_ledgers.length) ? res.linked_ledgers : [sg];
+          OPEN_BOOK_FORMS.delete(pageId);
+          if (ln.candidate_id) markCandidateResolvedInUI(ln.candidate_id, 'ignored');
+          recomputeActiveReviewCounts();
+          renderStatementReview();
+          updateStatementRowFromReview(ACTIVE_REVIEW);
+        } else {
+          if (Array.isArray(res.archived_ledger_ids) && res.archived_ledger_ids.length) {
+            const dead = new Set(res.archived_ledger_ids);
+            for (const row of (ACTIVE_REVIEW.lines || [])) {
+              if (Array.isArray(row.suggested_ledgers)) {
+                row.suggested_ledgers = row.suggested_ledgers.filter(
+                  item => !(item.ledger_page_ids || []).some(id => dead.has(id))
+                );
+              }
+            }
+            renderStatementReview();
+          } else {
+            btn.disabled = false;
+            btn.textContent = orig;
+          }
+        }
+      } catch (e) {
+        showToast('❌ ' + e.message);
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    };
+
+    window.submitBookStmtLine = async function(pageId, btn) {
+      const ln = findActiveLine(pageId);
+      if (!ln) return;
+      const item = (document.getElementById(`sb-item-${pageId}`)?.value || '').trim();
+      const txType = document.getElementById(`sb-tx-${pageId}`)?.value || '支出';
+      const paymentMethod = document.getElementById(`sb-pay-${pageId}`)?.value || ln.payment_method;
+      const category = document.getElementById(`sb-cat-${pageId}`)?.value || '家庭/雜項';
+      const necessity = document.getElementById(`sb-nec-${pageId}`)?.value || '必要日常支出';
+      if (!item) {
+        showToast('請輸入品項名稱');
+        return;
+      }
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '寫入中…';
+      try {
+        const resp = await fetch(`/api/statements/lines/${encodeURIComponent(pageId)}/book`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            item,
+            tx_type: txType,
+            payment_method: paymentMethod,
+            category,
+            necessity,
+            statement_id: ACTIVE_REVIEW.statement_id,
+            statement_page_id: ACTIVE_REVIEW.statement_page_id,
+            candidate_id: ln.candidate_id,
+          }),
+        });
+        const res = await resp.json();
+        showToast(res.message || (resp.ok ? '✅ 已轉記帳' : '❌ 失敗'));
+        if (resp.ok) {
+          ln.status = 'matched';
+          ln.linked_ledger_ids = res.linked_ledger_ids || [];
+          ln.linked_ledgers = [{
+            date: ln.date,
+            item,
+            twd_amount: ln.twd_amount,
+            payment_method: paymentMethod,
+            category,
+          }];
+          OPEN_BOOK_FORMS.delete(pageId);
+          if (ln.candidate_id) markCandidateResolvedInUI(ln.candidate_id, 'booked');
+          recomputeActiveReviewCounts();
+          renderStatementReview();
+          updateStatementRowFromReview(ACTIVE_REVIEW);
+        } else {
+          if (Array.isArray(res.archived_ledger_ids) && res.archived_ledger_ids.length) {
+            const dead = new Set(res.archived_ledger_ids);
+            for (const row of (ACTIVE_REVIEW.lines || [])) {
+              if (Array.isArray(row.suggested_ledgers)) {
+                row.suggested_ledgers = row.suggested_ledgers.filter(
+                  item => !(item.ledger_page_ids || []).some(id => dead.has(id))
+                );
+              }
+            }
+            renderStatementReview();
+          } else {
+            btn.disabled = false;
+            btn.textContent = orig;
+          }
+        }
+      } catch (e) {
+        showToast('❌ ' + e.message);
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    };
+
+    window.ignoreStmtLine = async function(pageId, btn) {
+      const ln = findActiveLine(pageId);
+      if (!ln) return;
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '忽略中…';
+      try {
+        const resp = await fetch(`/api/statements/lines/${encodeURIComponent(pageId)}/ignore`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            statement_id: ACTIVE_REVIEW.statement_id,
+            candidate_id: ln.candidate_id,
+          }),
+        });
+        const res = await resp.json();
+        showToast(res.message || '🗑️ 已忽略');
+        if (resp.ok) {
+          ln.status = 'ignored';
+          OPEN_BOOK_FORMS.delete(pageId);
+          if (ln.candidate_id) markCandidateResolvedInUI(ln.candidate_id, 'ignored');
+          recomputeActiveReviewCounts();
+          renderStatementReview();
+          updateStatementRowFromReview(ACTIVE_REVIEW);
+        } else {
+          if (Array.isArray(res.archived_ledger_ids) && res.archived_ledger_ids.length) {
+            const dead = new Set(res.archived_ledger_ids);
+            for (const row of (ACTIVE_REVIEW.lines || [])) {
+              if (Array.isArray(row.suggested_ledgers)) {
+                row.suggested_ledgers = row.suggested_ledgers.filter(
+                  item => !(item.ledger_page_ids || []).some(id => dead.has(id))
+                );
+              }
+            }
+            renderStatementReview();
+          } else {
+            btn.disabled = false;
+            btn.textContent = orig;
+          }
+        }
+      } catch (e) {
+        showToast('❌ ' + e.message);
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    };
+
+    window.reopenStmtLine = async function(pageId, btn) {
+      const ln = findActiveLine(pageId);
+      if (!ln) return;
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '處理中…';
+      try {
+        const resp = await fetch(`/api/statements/lines/${encodeURIComponent(pageId)}/reopen`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ statement_id: ACTIVE_REVIEW.statement_id }),
+        });
+        const res = await resp.json();
+        showToast(res.message || '↩️ 已恢復為未匹配');
+        if (resp.ok) {
+          ln.status = 'unmatched';
+          recomputeActiveReviewCounts();
+          renderStatementReview();
+          updateStatementRowFromReview(ACTIVE_REVIEW);
+        } else {
+          if (Array.isArray(res.archived_ledger_ids) && res.archived_ledger_ids.length) {
+            const dead = new Set(res.archived_ledger_ids);
+            for (const row of (ACTIVE_REVIEW.lines || [])) {
+              if (Array.isArray(row.suggested_ledgers)) {
+                row.suggested_ledgers = row.suggested_ledgers.filter(
+                  item => !(item.ledger_page_ids || []).some(id => dead.has(id))
+                );
+              }
+            }
+            renderStatementReview();
+          } else {
+            btn.disabled = false;
+            btn.textContent = orig;
+          }
+        }
+      } catch (e) {
+        showToast('❌ ' + e.message);
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    };
+
+    window.rerunStatementReconcile = async function(statementId, btn, opts = {}) {
+      const orig = btn ? btn.textContent : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '重新配對中…';
+      }
+      try {
+        const meta = RECENT_STATEMENTS_BY_KEY[statementId] || opts || {};
+        const resp = await fetch(`/api/statements/${encodeURIComponent(statementId)}/rerun`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            bank: meta.bank || (ACTIVE_REVIEW && ACTIVE_REVIEW.statement_id === statementId ? ACTIVE_REVIEW.bank : ''),
+            period: meta.period || (ACTIVE_REVIEW && ACTIVE_REVIEW.statement_id === statementId ? ACTIVE_REVIEW.period : ''),
+            sync_ledger: true,
+          }),
+        });
+        const res = await resp.json();
+        if (resp.ok && res.status === 'ok') {
+          showToast(res.message || '🔁 重新配對完成');
+          const card = document.getElementById('stmtReviewCard');
+          card.style.display = 'block';
+          ACTIVE_REVIEW = res;
+          ACTIVE_REVIEW._meta = meta;
+          OPEN_BOOK_FORMS.clear();
+          const actionableCount = (res.counts.ambiguous || 0) + (res.counts.unmatched || 0);
+          ACTIVE_REVIEW_TAB = actionableCount > 0 ? 'actionable' : 'all';
+          renderStatementReview();
+          updateStatementRowFromReview(res);
+          card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          await loadCreditCardHistory();
+        } else {
+          showToast('❌ 重新配對失敗：' + (res.message || '未知錯誤'));
+        }
+      } catch (e) {
+        showToast('❌ 重新配對失敗：' + e.message);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
+      }
+    };
+
+    document.getElementById('btnRerunReconcile').addEventListener('click', () => {
+      if (!ACTIVE_REVIEW) return;
+      const btn = document.getElementById('btnRerunReconcile');
+      window.rerunStatementReconcile(ACTIVE_REVIEW.statement_id, btn, ACTIVE_REVIEW._meta || {});
+    });
+    document.getElementById('btnFetchBilling').addEventListener('click', () => {
+      if (!ACTIVE_REVIEW) return;
+      openStatementReview(ACTIVE_REVIEW.statement_id, {
+        ...(ACTIVE_REVIEW._meta || {}),
+        sourceId: ACTIVE_REVIEW.source_id || (ACTIVE_REVIEW._meta && ACTIVE_REVIEW._meta.sourceId),
+        messageId: ACTIVE_REVIEW.message_id || (ACTIVE_REVIEW._meta && ACTIVE_REVIEW._meta.messageId),
+        fetchBilling: true,
+      });
+    });
+    document.getElementById('btnReloadReview').addEventListener('click', () => {
+      if (!ACTIVE_REVIEW) return;
+      openStatementReview(ACTIVE_REVIEW.statement_id, {
+        ...(ACTIVE_REVIEW._meta || {}),
+        sourceId: ACTIVE_REVIEW.source_id || (ACTIVE_REVIEW._meta && ACTIVE_REVIEW._meta.sourceId),
+        messageId: ACTIVE_REVIEW.message_id || (ACTIVE_REVIEW._meta && ACTIVE_REVIEW._meta.messageId),
+      });
+    });
+    document.getElementById('btnCloseReview').addEventListener('click', () => {
+      document.getElementById('stmtReviewCard').style.display = 'none';
+      ACTIVE_REVIEW = null;
+    });
+
+    // ------------------------------------------------------------------
+    // Historical Credit Card Statements Browser (by period / bank)
+    // ------------------------------------------------------------------
+
+    async function loadCreditCardHistory() {
+      const pSel = document.getElementById('histPeriodSelect');
+      const bSel = document.getElementById('histBankSelect');
+      const curP = pSel ? pSel.value : '';
+      const curB = bSel ? bSel.value : '';
+      const tb = document.getElementById('histTbody');
+      const params = new URLSearchParams();
+      if (curP) params.set('period', curP);
+      if (curB) params.set('bank', curB);
+
+      try {
+        const res = await fetch('/api/statements/history?' + params.toString()).then(r => r.json());
+        if (res.status !== 'ok') {
+          tb.innerHTML = `<tr><td colspan="6" class="hint" style="color:var(--rose)">讀取失敗：${esc(res.message || '未知錯誤')}</td></tr>`;
+          return;
+        }
+        const periods = res.periods || [];
+        const banks = res.banks || [];
+        if (pSel) {
+          pSel.innerHTML = '<option value="">全部期別</option>' +
+            periods.map(p => `<option value="${esc(p)}" ${p === curP ? 'selected' : ''}>${esc(p)}</option>`).join('');
+        }
+        if (bSel) {
+          bSel.innerHTML = '<option value="">全部銀行</option>' +
+            banks.map(b => `<option value="${esc(b)}" ${b === curB ? 'selected' : ''}>${esc(b)}</option>`).join('');
+        }
+
+        const list = res.statements || [];
+        document.getElementById('histCount').textContent = list.length;
+
+        // Compute combined payment total for filtered statements (using total_due when available, else net_lines_total)
+        let dueSum = 0;
+        let dueCount = 0;
+        let fallbackSum = 0;
+        let fallbackCount = 0;
+        for (const st of list) {
+          const bs = st.billing_summary || {};
+          const ct = st.computed_totals || {};
+          if (bs.total_due !== undefined && bs.total_due !== null) {
+            dueSum += Number(bs.total_due);
+            dueCount++;
+          } else if (ct.net_lines_total !== undefined && ct.net_lines_total !== null) {
+            fallbackSum += Number(ct.net_lines_total);
+            fallbackCount++;
+          }
+        }
+        const sumBar = document.getElementById('histSummaryBar');
+        if (list.length) {
+          const scopeLabel = [curP || '所有期別', curB || '所有銀行'].join(' · ');
+          const parts = [`篩選範圍：${scopeLabel}（共 ${list.length} 期帳單）`];
+          if (dueCount > 0) parts.push(`已讀取表頭應繳合計：${fmtTwd(dueSum)}（${dueCount} 張）`);
+          if (fallbackCount > 0) parts.push(`另有明細淨額合計：${fmtTwd(fallbackSum)}（${fallbackCount} 張）`);
+          if (dueCount + fallbackCount < list.length) {
+            parts.push(`尚有 ${list.length - dueCount - fallbackCount} 張可點「查看明細」載入金額`);
+          }
+          sumBar.textContent = parts.join(' ｜ ');
+        } else {
+          sumBar.textContent = '';
+        }
+
+        if (!list.length) {
+          tb.innerHTML = '<tr><td colspan="6" class="hint">此條件下查無信用卡帳單紀錄。</td></tr>';
+          return;
+        }
+
+        tb.innerHTML = list.map(st => {
+          const sid = st.statement_id;
+          // Merge metadata into RECENT_STATEMENTS_BY_KEY without overwriting Gmail sourceId/messageId if already known
+          const prevMeta = RECENT_STATEMENTS_BY_KEY[sid] || {};
+          RECENT_STATEMENTS_BY_KEY[sid] = {
+            sourceId: st.source_id || prevMeta.sourceId || '',
+            messageId: st.message_id || prevMeta.messageId || '',
+            bank: st.bank || prevMeta.bank || '',
+            label: st.title || prevMeta.label || `${st.bank} ${st.period}`,
+            period: st.period || prevMeta.period || '',
+            filename: st.filename || prevMeta.filename || '',
+          };
+
+          const bs = st.billing_summary || {};
+          const ct = st.computed_totals || {};
+          let amtHtml = '<span class="hint">點查看明細載入</span>';
+          if (bs.total_due !== undefined && bs.total_due !== null) {
+            amtHtml = `<strong style="color:var(--sky);font-size:14.5px;">${fmtTwd(bs.total_due)}</strong>` +
+              (bs.due_date ? `<div class="hint">截止 ${esc(bs.due_date)}</div>` : '');
+          } else if (ct.net_lines_total !== undefined && ct.net_lines_total !== null) {
+            amtHtml = `<strong>${fmtTwd(ct.net_lines_total)}</strong><div class="hint">明細淨額</div>`;
+          }
+
+          let statusHtml = '<span class="tag muted">📌 Notion 歷史紀錄</span>';
+          let needsAttention = false;
+          if (st.counts) {
+            const c = st.counts;
+            needsAttention = (c.ambiguous || 0) + (c.unmatched || 0) > 0;
+            const ambHtml = c.ambiguous > 0 ? `<span class="tag amber">需確認 ${c.ambiguous}</span>` : '需確認 0';
+            const unmHtml = c.unmatched > 0 ? `<span class="tag rose">未匹配 ${c.unmatched}</span>` : '未匹配 0';
+            statusHtml = `<span class="tag emerald">已對帳</span> <span class="hint">總計 ${c.lines_total}｜匹配 ${c.matched}｜</span>${ambHtml} <span class="hint">｜</span>${unmHtml}`;
+          }
+
+          return `
+            <tr>
+              <td style="white-space:nowrap;"><strong>${esc(st.period || '—')}</strong></td>
+              <td style="white-space:nowrap;"><span class="tag sky">${esc(st.bank || '未知')}</span></td>
+              <td>
+                <strong>${esc(st.title || sid)}</strong>
+                <div class="hint"><code>${esc(sid)}</code>${st.filename ? ` · ${esc(st.filename)}` : ''}</div>
+              </td>
+              <td class="num" data-stmt-billing="${esc(sid)}">${amtHtml}</td>
+              <td data-stmt-status="${esc(sid)}">${statusHtml}</td>
+              <td style="text-align:right;white-space:nowrap;">
+                <button class="small ${needsAttention ? 'amber' : 'primary'}" onclick="openStatementReviewByKey('${esc(sid)}')">🔍 查看明細</button>
+                <button class="small" onclick="rerunStatementReconcile('${esc(sid)}', this)">🔁 重新配對</button>
+              </td>
+            </tr>`;
+        }).join('');
+      } catch (e) {
+        tb.innerHTML = `<tr><td colspan="6" class="hint" style="color:var(--rose)">讀取失敗：${esc(e.message)}</td></tr>`;
+      }
+    }
+
     async function loadInvoices() {
+      const wrap = document.getElementById('invTableWrap');
+      const prevScrollTop = wrap ? wrap.scrollTop : 0;
       const res = await fetch('/api/invoices').then(r => r.json());
       const list = res.invoices || [];
       document.getElementById('invCount').textContent = list.length;
@@ -544,8 +1537,9 @@
         if (st === 'platform_fee_unlinked') return `<span class="tag amber">⚠️ 外送單疑漏記</span><div class="hint">${esc(note)}</div>`;
         if (inv.candidate_id && inv.candidate_status === 'pending') {
           const modeSel = buildModeSelect(inv.candidate_id, inv.candidate_entries_json, 'inv');
+          const activeMode = SELECTED_MODE[inv.candidate_id] || (MODE_DATA[inv.candidate_id] && MODE_DATA[inv.candidate_id].default_mode) || 'per_item';
           const initPreview = MODE_DATA[inv.candidate_id]
-            ? renderModePreview(inv.candidate_id, MODE_DATA[inv.candidate_id].default_mode || 'per_item')
+            ? renderModePreview(inv.candidate_id, activeMode)
             : (inv.candidate_detail || '');
           return `
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
@@ -566,6 +1560,7 @@
         const amt = inv.currency && inv.currency !== 'TWD'
           ? `${esc(inv.currency)} ${Number(inv.total).toLocaleString()}`
           : `NT$${Math.round(inv.total || 0).toLocaleString()}`;
+        const candAttr = (inv.candidate_id && inv.candidate_status === 'pending') ? ` data-inv-cand-id="${inv.candidate_id}"` : '';
         return `
           <tr>
             <td style="white-space:nowrap;">${dtLabel}</td>
@@ -573,9 +1568,10 @@
             <td><strong>${esc(inv.seller)}</strong></td>
             <td>${itemsHtml || '<span class="hint">—</span>'}</td>
             <td class="num"><strong>${amt}</strong></td>
-            <td>${statusTag(inv)}</td>
+            <td${candAttr}>${statusTag(inv)}</td>
           </tr>`;
       }).join('');
+      if (wrap) wrap.scrollTop = prevScrollTop;
     }
 
     document.getElementById('btnUploadInv').addEventListener('click', async () => {
@@ -621,10 +1617,13 @@
     document.getElementById('btnReloadCands').addEventListener('click', loadCandidates);
     document.getElementById('btnRefresh').addEventListener('click', loadStatements);
     document.getElementById('daysSelect').addEventListener('change', loadStatements);
+    document.getElementById('histPeriodSelect').addEventListener('change', loadCreditCardHistory);
+    document.getElementById('histBankSelect').addEventListener('change', loadCreditCardHistory);
+    document.getElementById('btnReloadHistory').addEventListener('click', loadCreditCardHistory);
 
     (async function init() {
       await loadAccountOptions();
-      await Promise.all([loadInvoices(), loadCandidates(), loadStatements()]);
+      await Promise.all([loadInvoices(), loadCandidates(), loadStatements(), loadCreditCardHistory()]);
     })();
   </script>
 </body>

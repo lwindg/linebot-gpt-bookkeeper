@@ -382,6 +382,161 @@ def create_dashboard_app(
         except Exception as exc:
             return jsonify({"status": "error", "message": str(exc)}), 500
 
+    @app.get("/api/statements/history")
+    def api_statements_history():
+        period = (request.args.get("period") or "").strip() or None
+        bank = (request.args.get("bank") or "").strip() or None
+        try:
+            runner = StatementPdfRunner(
+                db_path=db_path,
+                password_path=password_path,
+                rules_path=rules_path,
+            )
+            return jsonify(runner.list_credit_card_history(period=period, bank=bank))
+        except Exception as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 500
+
+    @app.post("/api/statements/<statement_id>/rerun")
+    def api_statement_rerun(statement_id: str):
+        body = request.get_json(silent=True) or {}
+        bank = str(body.get("bank") or "").strip() or None
+        period = str(body.get("period") or "").strip() or None
+        sync_ledger = bool(body.get("sync_ledger", True))
+        try:
+            runner = StatementPdfRunner(
+                db_path=db_path,
+                password_path=password_path,
+                rules_path=rules_path,
+            )
+            res = runner.rerun_reconcile(
+                statement_id=statement_id,
+                bank=bank,
+                period=period,
+                sync_ledger=sync_ledger,
+            )
+            return jsonify(res)
+        except Exception as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 500
+
+    @app.get("/api/statements/<statement_id>/details")
+    def api_statement_details(statement_id: str):
+        fetch_billing = str(request.args.get("fetch_billing") or "").lower() in ("1", "true", "yes")
+        source_id = (request.args.get("source_id") or "").strip() or None
+        message_id = (request.args.get("message_id") or "").strip() or None
+        try:
+            runner = StatementPdfRunner(
+                db_path=db_path,
+                password_path=password_path,
+                rules_path=rules_path,
+            )
+            res = runner.get_statement_details(
+                statement_id=statement_id,
+                fetch_billing_if_missing=fetch_billing,
+                source_id=source_id,
+                message_id=message_id,
+            )
+            return jsonify(res)
+        except Exception as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 500
+
+    @app.post("/api/statements/lines/<line_page_id>/ignore")
+    def api_statement_line_ignore(line_page_id: str):
+        body = request.get_json(silent=True) or {}
+        statement_id = str(body.get("statement_id") or "").strip() or None
+        candidate_id = body.get("candidate_id")
+        try:
+            runner = StatementPdfRunner(
+                db_path=db_path,
+                password_path=password_path,
+                rules_path=rules_path,
+            )
+            res = runner.ignore_statement_line(
+                line_page_id=line_page_id,
+                statement_id=statement_id,
+                candidate_id=int(candidate_id) if candidate_id else None,
+            )
+            return jsonify(res)
+        except Exception as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 500
+
+    @app.post("/api/statements/lines/<line_page_id>/reopen")
+    def api_statement_line_reopen(line_page_id: str):
+        body = request.get_json(silent=True) or {}
+        statement_id = str(body.get("statement_id") or "").strip() or None
+        try:
+            runner = StatementPdfRunner(
+                db_path=db_path,
+                password_path=password_path,
+                rules_path=rules_path,
+            )
+            res = runner.reopen_statement_line(
+                line_page_id=line_page_id,
+                statement_id=statement_id,
+            )
+            return jsonify(res)
+        except Exception as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 500
+
+    @app.post("/api/statements/lines/<line_page_id>/link")
+    def api_statement_line_link(line_page_id: str):
+        body = request.get_json(silent=True) or {}
+        ledger_ids = body.get("ledger_page_ids") or []
+        if isinstance(ledger_ids, str):
+            ledger_ids = [ledger_ids]
+        statement_id = str(body.get("statement_id") or "").strip() or None
+        statement_page_id = str(body.get("statement_page_id") or "").strip() or None
+        candidate_id = body.get("candidate_id")
+        if not ledger_ids:
+            return jsonify({"status": "error", "message": "請指定要綁定的帳目"}), 400
+        try:
+            runner = StatementPdfRunner(
+                db_path=db_path,
+                password_path=password_path,
+                rules_path=rules_path,
+            )
+            res = runner.link_statement_line(
+                line_page_id=line_page_id,
+                ledger_page_ids=[str(x) for x in ledger_ids if str(x).strip()],
+                statement_id=statement_id,
+                statement_page_id=statement_page_id,
+                candidate_id=int(candidate_id) if candidate_id else None,
+            )
+            code = 200 if res.get("status") == "ok" else 400
+            return jsonify(res), code
+        except Exception as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 500
+
+    @app.post("/api/statements/lines/<line_page_id>/book")
+    def api_statement_line_book(line_page_id: str):
+        body = request.get_json(silent=True) or {}
+        statement_id = str(body.get("statement_id") or "").strip() or None
+        statement_page_id = str(body.get("statement_page_id") or "").strip() or None
+        candidate_id = body.get("candidate_id")
+        try:
+            runner = StatementPdfRunner(
+                db_path=db_path,
+                password_path=password_path,
+                rules_path=rules_path,
+            )
+            res = runner.book_statement_line(
+                line_page_id=line_page_id,
+                item=str(body.get("item") or "").strip(),
+                category=str(body.get("category") or "").strip(),
+                payment_method=str(body.get("payment_method") or "").strip(),
+                necessity=str(body.get("necessity") or "必要日常支出").strip(),
+                project=str(body.get("project") or "日常").strip(),
+                tx_type=str(body.get("tx_type") or "").strip() or None,
+                detail=str(body.get("detail") or "").strip() or None,
+                statement_id=statement_id,
+                statement_page_id=statement_page_id,
+                candidate_id=int(candidate_id) if candidate_id else None,
+                user_id=os.getenv("TELEGRAM_CHAT_ID", DEFAULT_TELEGRAM_CHAT_ID),
+            )
+            code = 200 if res.get("status") == "ok" else 400
+            return jsonify(res), code
+        except Exception as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 500
+
     @app.get("/api/candidates")
     def api_candidates_list():
         scanner = GmailExpenseScanner(db_path=db_path)

@@ -249,7 +249,7 @@ def parse_notion_page(page: dict[str, Any]) -> dict[str, Any]:
         "detail": detail,
         "note": note,
         "last_edited_time": str(page.get("last_edited_time") or ""),
-        "archived": 1 if page.get("archived") else 0,
+        "archived": 1 if (page.get("archived") or page.get("in_trash")) else 0,
     }
 
 
@@ -517,6 +517,100 @@ class LocalLedger:
             "total_active": int(total_active),
             "synced_at": now_iso,
             "db_path": str(self.db_path),
+        }
+
+    def mark_archived_by_page_ids(self, page_ids: list[str]) -> int:
+        ids = [str(p).strip() for p in page_ids if str(p).strip()]
+        if not ids:
+            return 0
+        ph = ",".join("?" for _ in ids)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE transactions SET archived = 1 WHERE page_id IN ({ph})",
+                ids,
+            )
+            return int(cur.rowcount or 0)
+
+    def sync_date_range_from_notion(
+        self,
+        *,
+        start_date: str,
+        end_date: str,
+        token: str | None = None,
+        database_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Authoritatively sync a date window from Notion and archive rows deleted in Notion."""
+        notion_token = token or NOTION_TOKEN
+        notion_db = database_id or NOTION_DATABASE_ID
+        if not notion_token or not notion_db:
+            raise RuntimeError("NOTION_TOKEN or NOTION_DATABASE_ID is not configured")
+
+        # Run a quick incremental sync first so rows whose date was moved out of this range
+        # get updated to their new date instead of being falsely archived.
+        if self.get_meta("last_sync_at"):
+            try:
+                self.sync_from_notion(full=False, token=notion_token, database_id=notion_db)
+            except Exception as exc:
+                logger.warning("Incremental sync before date-range sync failed: %s", exc)
+
+        headers = {
+            "Authorization": f"Bearer {notion_token}",
+            "Content-Type": "application/json",
+            "Notion-Version": NOTION_VERSION,
+        }
+        url = f"https://api.notion.com/v1/databases/{notion_db}/query"
+        base_payload: dict[str, Any] = {
+            "page_size": 100,
+            "filter": {
+                "and": [
+                    {"property": "日期", "date": {"on_or_after": start_date}},
+                    {"property": "日期", "date": {"on_or_before": end_date}},
+                ]
+            },
+        }
+        pages: list[dict[str, Any]] = []
+        cursor: Optional[str] = None
+        while True:
+            payload = dict(base_payload)
+            if cursor:
+                payload["start_cursor"] = cursor
+            resp = requests.post(url, json=payload, headers=headers, timeout=30)
+            if resp.status_code != 200:
+                raise RuntimeError(f"Notion date-range query failed ({resp.status_code}): {resp.text[:300]}")
+            data = resp.json()
+            pages.extend(data.get("results") or [])
+            if not data.get("has_more"):
+                break
+            cursor = data.get("next_cursor")
+
+        parsed_rows = [parse_notion_page(p) for p in pages]
+        upserted = self.upsert_rows(parsed_rows)
+        active_page_ids = {r["page_id"] for r in parsed_rows if r.get("page_id") and not r.get("archived")}
+
+        archived_removed = 0
+        with self._connect() as conn:
+            existing_ids = {
+                str(r["page_id"])
+                for r in conn.execute(
+                    "SELECT page_id FROM transactions WHERE archived = 0 AND date >= ? AND date <= ?",
+                    (start_date, end_date),
+                ).fetchall()
+            }
+            stale = list(existing_ids - active_page_ids)
+            if stale:
+                for i in range(0, len(stale), 500):
+                    batch = stale[i : i + 500]
+                    ph = ",".join("?" for _ in batch)
+                    conn.execute(f"UPDATE transactions SET archived = 1 WHERE page_id IN ({ph})", batch)
+                archived_removed = len(stale)
+
+        return {
+            "mode": "date_range",
+            "start_date": start_date,
+            "end_date": end_date,
+            "fetched": len(pages),
+            "upserted": upserted,
+            "archived_removed": archived_removed,
         }
 
     # ------------------------------------------------------------------
