@@ -77,7 +77,7 @@ from app.services.statement_image_handler import (
     ensure_cc_statement_page,
     notion_create_cc_statement_lines,
 )
-from app.services.webhook_sender import send_to_webhook
+from app.services.webhook_sender import send_multiple_webhooks, send_to_webhook
 from app.shared.credit_card_config import get_bank_config
 
 logger = logging.getLogger(__name__)
@@ -1871,6 +1871,25 @@ class StatementPdfRunner:
                 },
             )
 
+        # Determine default card account for paying this statement
+        default_target_card = bank_methods[0] if bank_methods else ""
+        if not default_target_card:
+            for ln in parsed_lines:
+                if ln.get("payment_method"):
+                    default_target_card = str(ln["payment_method"])
+                    break
+
+        bill_payment = summary.get("bill_payment") if isinstance(summary.get("bill_payment"), dict) else None
+        if not bill_payment:
+            bill_payment = self._detect_existing_bill_payment(
+                bank=bank,
+                period=period or _extract_period_from_statement_ref(statement_id),
+                bank_methods=bank_methods,
+                expected_amount=billing_summary.get("total_due")
+                if billing_summary.get("total_due") is not None
+                else computed_totals.get("net_lines_total"),
+            )
+
         return {
             "status": "ok",
             "statement_id": statement_id,
@@ -1880,11 +1899,195 @@ class StatementPdfRunner:
             "bank": bank,
             "period": period,
             "filename": filename,
+            "default_target_card": default_target_card,
+            "bank_methods": bank_methods,
+            "bill_payment": bill_payment,
             "counts": counts,
             "billing_summary": billing_summary,
             "computed_totals": computed_totals,
             "billing_warning": billing_warning,
             "lines": enriched_lines,
+        }
+
+    def _detect_existing_bill_payment(
+        self,
+        *,
+        bank: str,
+        period: str,
+        bank_methods: list[str],
+        expected_amount: float | None,
+    ) -> dict[str, Any] | None:
+        """Best-effort check whether this statement's bill payment is already in local ledger."""
+        if not period or expected_amount is None or float(expected_amount) <= 0:
+            return None
+        try:
+            start_dt = datetime.strptime(f"{period[:7]}-01", "%Y-%m-%d").date()
+            end_dt = start_dt + timedelta(days=75)
+        except Exception:
+            return None
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT date, batch_id, transaction_id, item, original_amount, payment_method, tx_type
+                FROM transactions
+                WHERE archived = 0
+                  AND category = '系統/繳卡費'
+                  AND date BETWEEN ? AND ?
+                ORDER BY date DESC, transaction_id DESC
+                """,
+                (start_dt.isoformat(), end_dt.isoformat()),
+            ).fetchall()
+        exp = float(expected_amount)
+        card_set = {m for m in bank_methods if m}
+        by_batch: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        singles: list[dict[str, Any]] = []
+        for r in rows:
+            rd = dict(r)
+            if rd.get("batch_id"):
+                by_batch[str(rd["batch_id"])].append(rd)
+            else:
+                singles.append(rd)
+
+        for bid, grp in by_batch.items():
+            amt = abs(float(grp[0].get("original_amount") or 0.0))
+            if abs(amt - exp) > 5.0:
+                continue
+            pays = {str(x.get("payment_method") or "") for x in grp}
+            item_s = str(grp[0].get("item") or "")
+            if (card_set and (pays & card_set)) or (bank and bank in item_s):
+                payer = next((str(x["payment_method"]) for x in grp if x.get("tx_type") == "轉帳"), "")
+                target = next((str(x["payment_method"]) for x in grp if x.get("tx_type") == "收入"), "")
+                return {
+                    "date": grp[0]["date"],
+                    "amount": amt,
+                    "payer_account": payer,
+                    "target_card": target,
+                    "item": item_s,
+                    "source": "ledger",
+                }
+        for rd in singles:
+            amt = abs(float(rd.get("original_amount") or 0.0))
+            if abs(amt - exp) > 5.0:
+                continue
+            item_s = str(rd.get("item") or "")
+            if bank and bank in item_s:
+                return {
+                    "date": rd["date"],
+                    "amount": amt,
+                    "payer_account": str(rd.get("payment_method") or ""),
+                    "target_card": bank_methods[0] if bank_methods else "",
+                    "item": item_s,
+                    "source": "ledger",
+                }
+        return None
+
+    def book_statement_payment(
+        self,
+        *,
+        statement_id: str,
+        amount: float,
+        payer_account: str = "合庫",
+        target_card: str | None = None,
+        date_str: str | None = None,
+        bank: str | None = None,
+        period: str | None = None,
+        user_id: str = DEFAULT_TELEGRAM_CHAT_ID,
+    ) -> dict[str, Any]:
+        """Book a dual-entry credit card bill payment (轉帳 from payer + 收入 to credit card)."""
+        try:
+            amt = round(float(amount), 2)
+        except Exception:
+            return {"status": "error", "message": "繳款金額格式不正確"}
+        if amt <= 0:
+            return {"status": "error", "message": "繳款金額必須大於 0"}
+
+        run = self._get_run_by_statement_id(statement_id)
+        eff_bank = (bank or "").strip() or str((run or {}).get("bank") or "")
+        eff_period = (period or "").strip() or str((run or {}).get("period") or "") or _extract_period_from_statement_ref(statement_id)
+        if not eff_bank and "-" in statement_id:
+            cfg_guess = get_bank_config(statement_id.split("-", 1)[0])
+            if cfg_guess:
+                eff_bank = cfg_guess.bank_name
+        eff_bank_norm = _normalize_bank_name(eff_bank) if eff_bank else ""
+        cfg = get_bank_config(eff_bank_norm) if eff_bank_norm else None
+
+        eff_payer = (payer_account or "").strip() or "合庫"
+        eff_target = (target_card or "").strip() or (cfg.payment_methods_default[0] if cfg and cfg.payment_methods_default else "")
+        if not eff_target:
+            return {"status": "error", "message": "請選擇要入帳的信用卡別"}
+        eff_date = (date_str or "").strip()[:10] or datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d")
+
+        bank_label = eff_bank_norm or eff_target
+        item_name = f"{eff_payer}繳{bank_label}信用卡費"
+        detail_str = f"{eff_payer}繳{eff_target} {eff_period} 信用卡帳單".strip()
+
+        payload = {
+            "entries": [
+                {
+                    "日期": eff_date,
+                    "品項": item_name,
+                    "原幣別": "TWD",
+                    "原幣金額": amt,
+                    "匯率": 1.0,
+                    "付款方式": eff_payer,
+                    "分類": "系統/繳卡費",
+                    "必要性": "N/A",
+                    "專案": "日常",
+                    "交易類型": "轉帳",
+                    "明細說明": detail_str,
+                },
+                {
+                    "日期": eff_date,
+                    "品項": item_name,
+                    "原幣別": "TWD",
+                    "原幣金額": amt,
+                    "匯率": 1.0,
+                    "付款方式": eff_target,
+                    "分類": "系統/繳卡費",
+                    "必要性": "N/A",
+                    "專案": "日常",
+                    "交易類型": "收入",
+                    "明細說明": detail_str,
+                },
+            ]
+        }
+        try:
+            entries = _build_entries_for_ingest(payload, user_id=user_id)
+        except Exception as exc:
+            return {"status": "error", "message": f"驗證失敗：{exc}"}
+
+        _, failure = send_multiple_webhooks(entries, user_id=user_id)
+        if failure != 0:
+            return {"status": "error", "message": "❌ 寫入 Notion 繳卡費紀錄失敗"}
+
+        tx_ids = [e.交易ID for e in entries if e.交易ID]
+        if user_id and tx_ids:
+            KVStore().set(_ASSISTANT_LAST_CREATED_KEY.format(user_id=user_id), {"transaction_ids": tx_ids}, ttl=1800)
+        _best_effort_sync_local_cache(entries)
+
+        payment_record = {
+            "date": eff_date,
+            "amount": amt,
+            "payer_account": eff_payer,
+            "target_card": eff_target,
+            "item": item_name,
+            "transaction_ids": tx_ids,
+            "source": "statement_ui",
+        }
+        if run:
+            summary = dict(run.get("summary") or {})
+            summary["bill_payment"] = payment_record
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE statement_runs SET summary_json = ? WHERE id = ?",
+                    (json.dumps(summary, ensure_ascii=False), int(run["id"])),
+                )
+
+        return {
+            "status": "ok",
+            "bill_payment": payment_record,
+            "transaction_ids": tx_ids,
+            "message": f"✅ 已記繳卡費（雙分錄）｜{eff_payer} → {eff_target} NT${round(amt):,}（{eff_date}）",
         }
 
     def ignore_statement_line(

@@ -476,3 +476,78 @@ def test_sync_date_range_prunes_deleted_notion_pages(tmp_path):
     assert rows["keep-in-range"] == 0
     assert rows["deleted-in-notion"] == 1
     assert rows["outside-range"] == 0
+
+
+def test_book_statement_bill_payment_dual_entry(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    db_path = tmp_path / "ledger.db"
+    runner = StatementPdfRunner(db_path=db_path, api_key="test-key")
+    runner._save_run(
+        message_id="msg-fb-pay",
+        source_id="fubon_cc",
+        bank="富邦",
+        kind="credit_card",
+        period="2026-11",
+        filename="2026年11月信用卡帳單.pdf",
+        statement_id="fubon-2026-11-paytest",
+        status="ok",
+        lines_total=2,
+        matched=2,
+        ambiguous=0,
+        unmatched=0,
+        candidates_created=0,
+        summary={"billing_summary": {"total_due": 8857.0, "due_date": "2026-12-15"}},
+    )
+
+    app = create_dashboard_app(db_path=db_path)
+    client = app.test_client()
+
+    captured_entries = []
+
+    def fake_send_multi(entries, user_id=None):
+        captured_entries.extend(entries)
+        return len(entries), 0
+
+    with (
+        patch("app.services.statement_pdf_runner.send_multiple_webhooks", side_effect=fake_send_multi),
+        patch("app.services.statement_pdf_runner._best_effort_sync_local_cache"),
+    ):
+        resp = client.post(
+            "/api/statements/fubon-2026-11-paytest/pay-bill",
+            json={"amount": 8857, "date": "2026-12-08"},
+        )
+        assert resp.status_code == 200
+        body = resp.get_json()
+        assert body["status"] == "ok"
+        assert body["bill_payment"]["payer_account"] == "合庫"
+        assert body["bill_payment"]["target_card"] == "富邦 Costco"
+        assert body["bill_payment"]["amount"] == 8857.0
+
+    assert len(captured_entries) == 2
+    e1, e2 = captured_entries
+    assert e1.付款方式 == "合庫"
+    assert e1.交易類型 == "轉帳"
+    assert e1.分類 == "系統/繳卡費"
+    assert e1.必要性 == "N/A"
+    assert e1.原幣金額 == 8857.0
+    assert e1.品項 == "合庫繳富邦信用卡費"
+
+    assert e2.付款方式 == "富邦 Costco"
+    assert e2.交易類型 == "收入"
+    assert e2.分類 == "系統/繳卡費"
+    assert e2.必要性 == "N/A"
+    assert e2.原幣金額 == 8857.0
+    # Shared batch prefix on transaction_id
+    assert e1.交易ID.rsplit("-", 1)[0] == e2.交易ID.rsplit("-", 1)[0]
+
+    # Verify bill_payment is persisted and returned by get_statement_details
+    with (
+        patch("app.services.statement_pdf_runner._fetch_statement_lines", return_value=[]),
+        patch("app.services.local_ledger.LocalLedger.sync_date_range_from_notion"),
+    ):
+        r_det = client.get("/api/statements/fubon-2026-11-paytest/details")
+        assert r_det.status_code == 200
+        det = r_det.get_json()
+        assert det["default_target_card"] == "富邦 Costco"
+        assert det["bill_payment"]["amount"] == 8857.0
+        assert det["bill_payment"]["payer_account"] == "合庫"

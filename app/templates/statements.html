@@ -53,13 +53,20 @@
     .card-head h2 { margin: 0; font-size: 17px; }
     .hint { font-size: 12.5px; color: var(--muted); }
 
-    select, button, input[type="text"] {
+    select, button, input[type="text"], input[type="number"], input[type="date"] {
       background: var(--surface-2); color: var(--text);
       border: 1px solid var(--border); border-radius: 10px;
       padding: 8px 12px; font-size: 13.5px; font-weight: 600;
     }
     select, button { cursor: pointer; }
-    input[type="text"] { font-weight: 500; }
+    input[type="text"], input[type="number"], input[type="date"] { font-weight: 500; }
+    .pay-bill-bar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+      background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.32);
+      border-radius: 12px; padding: 10px 14px; margin-bottom: 14px;
+    }
+    .pay-bill-bar label { font-size: 12.5px; color: var(--muted); display: inline-flex; align-items: center; gap: 5px; }
+    .pay-bill-bar select, .pay-bill-bar input { padding: 5px 8px; font-size: 13px; border-radius: 8px; }
     button:hover { border-color: var(--sky); }
     button.primary { background: #0284c7; border-color: #38bdf8; }
     button.primary:hover { background: #0369a1; }
@@ -271,6 +278,7 @@
         </div>
       </div>
       <div id="stmtBillingSummary"></div>
+      <div id="stmtPayBillBar"></div>
       <div id="stmtReviewTabs" class="tab-bar"></div>
       <div class="table-wrap">
         <table>
@@ -344,6 +352,7 @@
     let ACTIVE_REVIEW_TAB = 'actionable'; // 'actionable' | 'all' | 'matched' | 'ignored'
     const OPEN_BOOK_FORMS = new Set(); // line_page_id with expanded inline booking form
     const BOOK_FORM_DRAFTS = {}; // line_page_id -> { item, tx, pay, cat, nec }
+    const BILL_PAY_DRAFTS = {}; // statement_id -> { payer, target, amount, date }
     const RECENT_STATEMENTS_BY_KEY = {}; // statement_id -> metadata object
 
     function showToast(msg) {
@@ -813,6 +822,18 @@
     };
 
     function snapshotOpenBookFormDrafts() {
+      if (ACTIVE_REVIEW && ACTIVE_REVIEW.statement_id) {
+        const sid = ACTIVE_REVIEW.statement_id;
+        const pEl = document.getElementById('pb-payer');
+        if (pEl) {
+          BILL_PAY_DRAFTS[sid] = {
+            payer: pEl.value,
+            target: document.getElementById('pb-target')?.value,
+            amount: document.getElementById('pb-amount')?.value,
+            date: document.getElementById('pb-date')?.value,
+          };
+        }
+      }
       for (const pid of OPEN_BOOK_FORMS) {
         const itemEl = document.getElementById(`sb-item-${pid}`);
         if (!itemEl) continue;
@@ -831,6 +852,7 @@
       card.style.display = 'block';
       document.getElementById('stmtReviewTitle').textContent = `💳 帳單核對：${opts.label || opts.period || statementId}`;
       document.getElementById('stmtBillingSummary').innerHTML = '';
+      document.getElementById('stmtPayBillBar').innerHTML = '';
       document.getElementById('stmtReviewTabs').innerHTML = '';
       document.getElementById('stmtReviewTbody').innerHTML = '<tr><td colspan="6" class="hint">⏳ 正在從 Notion 讀取對帳明細與帳本候選…</td></tr>';
       card.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -957,6 +979,48 @@
               <span class="tag muted">忽略 ${c.ignored}</span>
             </div>
           </div>
+        </div>`;
+
+      // One-click Credit Card Bill Payment bar (dual entry: 合庫 轉帳 -> 信用卡 收入)
+      const sid = d.statement_id;
+      const pbDraft = BILL_PAY_DRAFTS[sid] || {};
+      const todayStr = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+      const rawSuggestedAmt = hasTotalDue ? Number(bs.total_due) : Number(ct.net_lines_total || 0);
+      const defAmt = rawSuggestedAmt > 0 ? Math.round(rawSuggestedAmt) : '';
+      const curPayer = pbDraft.payer || '合庫';
+      const curTarget = pbDraft.target || d.default_target_card || (d.bank_methods && d.bank_methods[0]) || '';
+      const curAmt = pbDraft.amount !== undefined ? pbDraft.amount : defAmt;
+      const curDate = pbDraft.date || todayStr;
+
+      const payerOpts = Array.from(new Set(['合庫', ...ACCOUNTS.filter(a => a !== 'N/A'), curPayer].filter(Boolean)));
+      const targetOpts = Array.from(new Set([...(d.bank_methods || []), curTarget, ...ACCOUNTS.filter(a => a !== 'N/A')].filter(Boolean)));
+      const bp = d.bill_payment || null;
+      const paidBadge = bp
+        ? `<span class="tag emerald">✅ 已記繳卡費</span><span class="hint">${esc(bp.date || '')}｜${esc(bp.payer_account || '合庫')} → ${esc(bp.target_card || curTarget)} ${fmtTwd(bp.amount)}</span>`
+        : '';
+
+      document.getElementById('stmtPayBillBar').innerHTML = `
+        <div class="pay-bill-bar">
+          <strong style="font-size:13.5px;color:var(--emerald);">💸 記錄繳此期卡費</strong>
+          ${paidBadge}
+          <label>付款帳戶
+            <select id="pb-payer">
+              ${payerOpts.map(v => `<option value="${esc(v)}" ${v === curPayer ? 'selected' : ''}>${esc(v)}</option>`).join('')}
+            </select>
+          </label>
+          <span class="hint">→</span>
+          <label>繳入卡片
+            <select id="pb-target">
+              ${targetOpts.map(v => `<option value="${esc(v)}" ${v === curTarget ? 'selected' : ''}>${esc(v)}</option>`).join('')}
+            </select>
+          </label>
+          <label>金額 NT$
+            <input id="pb-amount" type="number" step="1" min="1" value="${esc(curAmt)}" style="width:110px;" placeholder="應繳金額" />
+          </label>
+          <label>日期
+            <input id="pb-date" type="date" value="${esc(curDate)}" />
+          </label>
+          <button class="small primary" onclick="submitPayStatementBill(this)">${bp ? '💸 再次記繳卡費' : '💸 一鍵記繳卡費'}</button>
         </div>`;
 
       // Tabs
@@ -1314,6 +1378,59 @@
             btn.disabled = false;
             btn.textContent = orig;
           }
+        }
+      } catch (e) {
+        showToast('❌ ' + e.message);
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    };
+
+    window.submitPayStatementBill = async function(btn) {
+      if (!ACTIVE_REVIEW) return;
+      const payer = document.getElementById('pb-payer')?.value || '合庫';
+      const target = document.getElementById('pb-target')?.value || '';
+      const amtRaw = document.getElementById('pb-amount')?.value || '';
+      const dateStr = document.getElementById('pb-date')?.value || '';
+      const amt = Number(amtRaw);
+      if (!amt || amt <= 0) {
+        showToast('請輸入大於 0 的繳款金額');
+        return;
+      }
+      if (!target) {
+        showToast('請選擇要繳入的信用卡');
+        return;
+      }
+      if (ACTIVE_REVIEW.bill_payment) {
+        if (!confirm(`此期帳單已有繳卡費紀錄（${ACTIVE_REVIEW.bill_payment.date || ''} ${fmtTwd(ACTIVE_REVIEW.bill_payment.amount)}），確定要再記一筆嗎？`)) {
+          return;
+        }
+      }
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '記帳中…';
+      try {
+        const resp = await fetch(`/api/statements/${encodeURIComponent(ACTIVE_REVIEW.statement_id)}/pay-bill`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            payer_account: payer,
+            target_card: target,
+            amount: amt,
+            date: dateStr,
+            bank: ACTIVE_REVIEW.bank || (ACTIVE_REVIEW._meta && ACTIVE_REVIEW._meta.bank) || '',
+            period: ACTIVE_REVIEW.period || (ACTIVE_REVIEW._meta && ACTIVE_REVIEW._meta.period) || '',
+          }),
+        });
+        const res = await resp.json();
+        showToast(res.message || (resp.ok ? '✅ 已記繳卡費' : '❌ 記帳失敗'));
+        if (resp.ok && res.bill_payment) {
+          ACTIVE_REVIEW.bill_payment = res.bill_payment;
+          delete BILL_PAY_DRAFTS[ACTIVE_REVIEW.statement_id];
+          renderStatementReview();
+        } else {
+          btn.disabled = false;
+          btn.textContent = orig;
         }
       } catch (e) {
         showToast('❌ ' + e.message);

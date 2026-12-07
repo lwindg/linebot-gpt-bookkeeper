@@ -418,6 +418,30 @@ def create_dashboard_app(
         except Exception as exc:
             return jsonify({"status": "error", "message": str(exc)}), 500
 
+    @app.post("/api/statements/<statement_id>/pay-bill")
+    def api_statement_pay_bill(statement_id: str):
+        body = request.get_json(silent=True) or {}
+        try:
+            runner = StatementPdfRunner(
+                db_path=db_path,
+                password_path=password_path,
+                rules_path=rules_path,
+            )
+            res = runner.book_statement_payment(
+                statement_id=statement_id,
+                amount=body.get("amount"),
+                payer_account=str(body.get("payer_account") or "合庫").strip() or "合庫",
+                target_card=str(body.get("target_card") or "").strip() or None,
+                date_str=str(body.get("date") or "").strip() or None,
+                bank=str(body.get("bank") or "").strip() or None,
+                period=str(body.get("period") or "").strip() or None,
+                user_id=os.getenv("TELEGRAM_CHAT_ID", DEFAULT_TELEGRAM_CHAT_ID),
+            )
+            code = 200 if res.get("status") == "ok" else 400
+            return jsonify(res), code
+        except Exception as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 500
+
     @app.get("/api/statements/<statement_id>/details")
     def api_statement_details(statement_id: str):
         fetch_billing = str(request.args.get("fetch_billing") or "").lower() in ("1", "true", "yes")
