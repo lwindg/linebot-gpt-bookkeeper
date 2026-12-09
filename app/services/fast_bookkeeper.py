@@ -27,6 +27,8 @@ from app.assistant_cli import (
     _build_entries_for_ingest,
     _entry_to_dict,
     _lock_snapshot,
+    _merge_expression_into_detail,
+    evaluate_amount_expression,
 )
 from app.gpt.types import BookkeepingEntry
 from app.processor import process_with_parser
@@ -153,6 +155,13 @@ def _compact_system_prompt(
   - 記為 1 筆**負數支出**以自動沖銷真實支出（不計入收入）：
     - `交易類型: "支出"`、`原幣金額: -4800`（負數）、`分類: "折抵/回饋"`、`必要性: "必要日常支出"`、`付款方式: 收到款的帳戶`、`代墊狀態: "代墊"`、`收款支付對象: "團員"（或還款人）`、`專案: 對應行程專案`。
 
+【算式、單價×數量與多價合併規則（重要）】
+- 當輸入包含**單價×數量**（如「刈包 75*3 現金」「刈包 75x3 現金」「刈包 75元3個 現金」「三個刈包一個七十五」）或**同品項／同一餐多項金額加總或扣折**（如「晚餐2份150+235現金」「午餐 150+235-30 狗卡」「咖啡 (120+140)*0.9 狗卡」）：
+  - **合併記為 1 筆**，不要拆成多筆同品項。
+  - 在該筆填入 `"金額算式"`（純數學算式字串，僅含數字與 `+ - * / ()`，如 `"75*3"`、`"150+235"`、`"150+235-30"`、`"(120+140)*0.9"`）；系統會由 Python 精準計算並自動覆寫 `原幣金額`，同時把算式寫入 `明細說明`。
+  - 若有份數或簡短補充可放在 `明細說明`（例：`晚餐2份150+235現金` → `品項: "晚餐"`、`金額算式: "150+235"`、`明細說明: "2份"`）。
+- 若明確列出**不同品項各自金額**（如「刈包 75 豆漿 30 現金」），仍照常拆成多筆。
+
 【輸出 JSON 格式（依意圖選一種）】
 1. 一般記帳（支出／收入／多筆／收據）：
 {{
@@ -165,6 +174,7 @@ def _compact_system_prompt(
       "品項": "精簡乾淨的品項名稱（去除買了／花了／元／付款詞）",
       "原幣別": "TWD（或 JPY/USD/EUR/CNY 等，若未提且無幣別鎖則 TWD）",
       "原幣金額": 數字（折扣或退款可為負數）,
+      "金額算式": "選填；若有單價×數量或加減乘除算式請填純算式字串（如 75*3、150+235），無則省略或 null",
       "付款方式": "從允許清單選，未提則省略或 null 讓系統套用鎖定",
       "分類": "必須完全符合允許分類清單",
       "交易類型": "支出 或 收入",
@@ -746,11 +756,27 @@ class FastBookkeeper:
 
         # Normalize & validate updated fields before touching Notion
         fields: dict[str, Any] = {}
+        expr_display = ""
+        raw_expr_field = str(raw_fields.get("金額算式") or raw_fields.get("算式") or "").strip()
         for k, v in raw_fields.items():
             if v is None or str(v).strip() == "":
                 continue
+            if k in ("金額算式", "算式"):
+                continue
             if k in ("原幣金額", "金額"):
-                fields["原幣金額"] = float(v)
+                if isinstance(v, str):
+                    try:
+                        fields["原幣金額"] = float(v)
+                    except ValueError:
+                        try:
+                            calc_val, disp, has_binop = evaluate_amount_expression(v)
+                        except ValueError as exc:
+                            return FastBookkeeperResult(status="clarify", intent="update_last", reply_text=f"金額格式有誤：{exc}", transcript=transcript, model=used_model)
+                        fields["原幣金額"] = calc_val
+                        if has_binop:
+                            expr_display = disp
+                else:
+                    fields["原幣金額"] = float(v)
             elif k == "分類":
                 fields["分類"] = resolve_category_input(str(v), original_category=None)
             elif k == "付款方式":
@@ -765,6 +791,18 @@ class FastBookkeeper:
                 fields["必要性"] = normalize_necessity(str(v), tx_type="支出")
             elif k in ("品項", "日期", "專案", "明細說明", "附註"):
                 fields[k] = str(v).strip()
+
+        if raw_expr_field:
+            try:
+                calc_val, disp, has_binop = evaluate_amount_expression(raw_expr_field)
+            except ValueError as exc:
+                return FastBookkeeperResult(status="clarify", intent="update_last", reply_text=f"金額算式格式有誤：{exc}", transcript=transcript, model=used_model)
+            fields["原幣金額"] = calc_val
+            if has_binop:
+                expr_display = disp
+
+        if expr_display:
+            fields["明細說明"] = _merge_expression_into_detail(str(fields.get("明細說明") or ""), expr_display)
 
         if not fields:
             return FastBookkeeperResult(status="clarify", intent="update_last", reply_text="沒有可更新的有效欄位。", transcript=transcript, model=used_model)
@@ -922,6 +960,15 @@ class FastBookkeeper:
         )
 
     @staticmethod
+    def _format_entry_amount(e: BookkeepingEntry) -> str:
+        if e.原幣別 != "TWD":
+            return f"{e.原幣別} {e.原幣金額:g}"
+        val = float(e.原幣金額)
+        if val.is_integer():
+            return f"NT${int(round(val)):,}"
+        return f"NT${val:,.2f}".rstrip("0").rstrip(".")
+
+    @staticmethod
     def _format_created_reply(
         entries: list[BookkeepingEntry],
         *,
@@ -934,8 +981,9 @@ class FastBookkeeper:
         header = "🧪 [預覽未入帳]" if dry_run else "✅ 已記帳"
         if len(entries) == 1:
             e = entries[0]
-            amt_s = f"{e.原幣別} {e.原幣金額:g}" if e.原幣別 != "TWD" else f"NT${round(e.原幣金額):,}"
-            lines.append(f"{header}｜{e.品項} {amt_s}｜{e.付款方式}")
+            amt_s = FastBookkeeper._format_entry_amount(e)
+            detail_s = f"（{e.明細說明}）" if e.明細說明 and len(e.明細說明) <= 40 else ""
+            lines.append(f"{header}｜{e.品項} {amt_s}{detail_s}｜{e.付款方式}")
             meta = [e.分類]
             if e.必要性 and e.必要性 != "N/A":
                 meta.append(e.必要性)
@@ -944,14 +992,17 @@ class FastBookkeeper:
             if e.代墊狀態 and e.代墊狀態 != "無":
                 who = f":{e.收款支付對象}" if e.收款支付對象 else ""
                 meta.append(f"{e.代墊狀態}{who}")
+            if e.明細說明 and len(e.明細說明) > 40:
+                meta.append(e.明細說明)
             lines.append(" · ".join(meta) + f"（{e.日期}）")
         else:
             total = sum(round((e.原幣金額 or 0) * (e.匯率 or 1.0)) for e in entries if e.交易類型 == "支出")
             lines.append(f"{header}（共 {len(entries)} 筆" + (f"，支出合計 NT${total:,}" if total else "") + "）")
             for e in entries:
-                amt_s = f"{e.原幣別} {e.原幣金額:g}" if e.原幣別 != "TWD" else f"NT${round(e.原幣金額):,}"
+                amt_s = FastBookkeeper._format_entry_amount(e)
+                detail_s = f"（{e.明細說明}）" if e.明細說明 and len(e.明細說明) <= 30 else ""
                 proj_s = f" [{e.專案}]" if e.專案 and e.專案 != "日常" else ""
                 nec_s = f"·{e.必要性}" if e.必要性 and e.必要性 != "N/A" else ""
                 adv_s = f" [{e.代墊狀態}{(':' + e.收款支付對象) if e.收款支付對象 else ''}]" if e.代墊狀態 and e.代墊狀態 != "無" else ""
-                lines.append(f"• {e.品項} {amt_s}｜{e.付款方式}｜{e.分類}{nec_s}{proj_s}{adv_s}")
+                lines.append(f"• {e.品項} {amt_s}{detail_s}｜{e.付款方式}｜{e.分類}{nec_s}{proj_s}{adv_s}")
         return "\n".join(lines)

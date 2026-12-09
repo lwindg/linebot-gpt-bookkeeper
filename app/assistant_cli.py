@@ -16,7 +16,9 @@ NOTE: LINE bot routing remains unchanged. This CLI is a separate local entry.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
+import math
 import re
 import sys
 from dataclasses import asdict
@@ -437,6 +439,126 @@ def cmd_apply(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+_AMOUNT_EXPR_TRANS = str.maketrans(
+    {
+        "０": "0",
+        "１": "1",
+        "２": "2",
+        "３": "3",
+        "４": "4",
+        "５": "5",
+        "６": "6",
+        "７": "7",
+        "８": "8",
+        "９": "9",
+        "．": ".",
+        "＋": "+",
+        "－": "-",
+        "—": "-",
+        "–": "-",
+        "＊": "*",
+        "×": "*",
+        "x": "*",
+        "X": "*",
+        "／": "/",
+        "÷": "/",
+        "（": "(",
+        "）": ")",
+    }
+)
+
+
+def evaluate_amount_expression(expr: str) -> tuple[float, str, bool]:
+    """Safely evaluate a basic arithmetic expression (+, -, *, /, parentheses).
+
+    Returns ``(computed_value, display_expr, has_binary_op)``.
+    Raises ``ValueError`` if the expression is empty, unsafe, or invalid.
+    """
+    raw = str(expr or "").strip()
+    if not raw:
+        raise ValueError("empty arithmetic expression")
+    if len(raw) > 120:
+        raise ValueError("arithmetic expression too long")
+
+    norm = raw.translate(_AMOUNT_EXPR_TRANS)
+    norm = re.sub(r"(?<=\d),(?=\d{3}\b)", "", norm)
+    norm = re.sub(r"\s+", "", norm)
+    if not norm:
+        raise ValueError("empty arithmetic expression")
+
+    try:
+        tree = ast.parse(norm, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"invalid arithmetic expression: {expr}") from exc
+
+    node_count = 0
+    has_binop = False
+
+    def _eval(node: ast.AST) -> float:
+        nonlocal node_count, has_binop
+        node_count += 1
+        if node_count > 60:
+            raise ValueError("arithmetic expression too complex")
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise ValueError(f"invalid literal in arithmetic expression: {expr}")
+            return float(node.value)
+        if isinstance(node, ast.UnaryOp):
+            operand = _eval(node.operand)
+            if isinstance(node.op, ast.UAdd):
+                return operand
+            if isinstance(node.op, ast.USub):
+                return -operand
+            raise ValueError(f"unsupported unary operator in expression: {expr}")
+        if isinstance(node, ast.BinOp):
+            has_binop = True
+            left = _eval(node.left)
+            right = _eval(node.right)
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                if right == 0:
+                    raise ValueError("division by zero in arithmetic expression")
+                return left / right
+            raise ValueError(f"unsupported operator in expression: {expr}")
+        raise ValueError(f"unsupported syntax in arithmetic expression: {expr}")
+
+    val = _eval(tree)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite result in arithmetic expression: {expr}")
+
+    rounded = round(val, 2)
+    if abs(rounded - round(rounded)) < 1e-9:
+        rounded = float(round(rounded))
+
+    display_expr = norm.replace("*", "×").replace("/", "÷")
+    return rounded, display_expr, has_binop
+
+
+def _merge_expression_into_detail(detail: str, display_expr: str) -> str:
+    clean_detail = (detail or "").strip()
+    clean_expr = (display_expr or "").strip()
+    if not clean_expr:
+        return clean_detail
+    if not clean_detail:
+        return clean_expr
+    norm_detail = (
+        re.sub(r"\s+", "", clean_detail)
+        .translate(_AMOUNT_EXPR_TRANS)
+        .replace("*", "×")
+        .replace("/", "÷")
+    )
+    if clean_expr in norm_detail:
+        return clean_detail
+    return f"{clean_detail} {clean_expr}"
+
+
 def _build_entries_for_ingest(
     payload: Any,
     *,
@@ -476,15 +598,36 @@ def _build_entries_for_ingest(
         if not item_name:
             raise ValueError(f"entry[{idx}] missing 品項")
 
+        raw_expr = str(raw.get("金額算式") or raw.get("算式") or raw.get("amount_expr") or "").strip()
         raw_amount = raw.get("原幣金額")
         if raw_amount is None:
             raw_amount = raw.get("金額")
-        if raw_amount is None:
-            raise ValueError(f"entry[{idx}] missing 原幣金額")
-        try:
-            amount = float(raw_amount)
-        except Exception as exc:
-            raise ValueError(f"entry[{idx}] invalid 原幣金額: {raw_amount}") from exc
+
+        if not raw_expr and isinstance(raw_amount, str):
+            cand = raw_amount.strip()
+            if any(op in cand for op in ("+", "-", "*", "/", "×", "÷", "x", "X", "＋", "－", "＊", "／", "(")):
+                # Only treat as expression if it fails plain float conversion
+                try:
+                    float(cand)
+                except ValueError:
+                    raw_expr = cand
+
+        expr_display = ""
+        if raw_expr:
+            try:
+                calc_amount, display_expr, has_binop = evaluate_amount_expression(raw_expr)
+            except ValueError as exc:
+                raise ValueError(f"entry[{idx}] invalid 金額算式: {raw_expr} ({exc})") from exc
+            amount = calc_amount
+            if has_binop:
+                expr_display = display_expr
+        else:
+            if raw_amount is None:
+                raise ValueError(f"entry[{idx}] missing 原幣金額")
+            try:
+                amount = float(raw_amount)
+            except Exception as exc:
+                raise ValueError(f"entry[{idx}] invalid 原幣金額: {raw_amount}") from exc
         if amount == 0:
             raise ValueError(f"entry[{idx}] 原幣金額 cannot be 0")
 
@@ -556,6 +699,8 @@ def _build_entries_for_ingest(
         else:
             necessity = normalize_necessity(raw_necessity, tx_type=tx_type, is_cashflow=is_cashflow)
 
+        detail_note = _merge_expression_into_detail(str(raw.get("明細說明") or "").strip(), expr_display)
+
         entry = BookkeepingEntry(
             intent="bookkeeping",
             日期=date_str,
@@ -566,7 +711,7 @@ def _build_entries_for_ingest(
             匯率=fx_rate,
             付款方式=payment,
             交易ID=str(raw.get("交易ID") or "").strip(),
-            明細說明=str(raw.get("明細說明") or "").strip(),
+            明細說明=detail_note,
             分類=category,
             交易類型=tx_type,
             專案=project,

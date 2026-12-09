@@ -201,3 +201,117 @@ def test_ingest_today_explicit_date_uses_current_time_not_235900(monkeypatch) ->
         now=now,
     )
     assert entries_past[0].交易ID == "20261201-235900"
+
+
+def test_evaluate_amount_expression_and_safety() -> None:
+    import pytest
+    from app.assistant_cli import evaluate_amount_expression
+
+    assert evaluate_amount_expression("75*3") == (225.0, "75×3", True)
+    assert evaluate_amount_expression("75x3") == (225.0, "75×3", True)
+    assert evaluate_amount_expression("７５×３") == (225.0, "75×3", True)
+    assert evaluate_amount_expression("150+235") == (385.0, "150+235", True)
+    assert evaluate_amount_expression("(120 + 140) * 0.9") == (234.0, "(120+140)×0.9", True)
+    assert evaluate_amount_expression("1,200+350-50") == (1500.0, "1200+350-50", True)
+    assert evaluate_amount_expression("180") == (180.0, "180", False)
+
+    for bad in ("", "abc", "1/0", "2**100", "__import__('os').system('id')", "True+1"):
+        with pytest.raises(ValueError):
+            evaluate_amount_expression(bad)
+
+
+def test_fast_bookkeeper_arithmetic_expression_overrides_llm_math_and_records_detail(monkeypatch) -> None:
+    class DummyLock:
+        def __init__(self, user_id):
+            pass
+
+        def get_payment_lock(self):
+            return None
+
+        def get_project_lock(self):
+            return None
+
+        def get_currency_lock(self):
+            return None
+
+        def get_reconcile_lock(self):
+            return None
+
+    monkeypatch.setattr("app.services.fast_bookkeeper.LockService", DummyLock)
+    monkeypatch.setattr("app.assistant_cli.LockService", DummyLock)
+    monkeypatch.setattr("app.services.fast_bookkeeper.get_project_options", lambda kv: (["日常"], None))
+
+    bk = FastBookkeeper(api_key="test-key", model="gemini-3.8-flash")
+
+    # 1) LLM miscalculates 75*3 as 200 -> Python must override to 225 and record "75×3"
+    monkeypatch.setattr(
+        bk,
+        "_call_gemini",
+        lambda **kwargs: (
+            {
+                "intent": "bookkeeping",
+                "entries": [
+                    {
+                        "品項": "刈包",
+                        "原幣金額": 200,
+                        "金額算式": "75*3",
+                        "付款方式": "現金",
+                        "分類": "家庭/餐飲/午餐",
+                        "必要性": "必要日常支出",
+                    }
+                ],
+            },
+            "gemini-3.8-flash",
+        ),
+    )
+    res1 = bk.handle_text("刈包 75*3 現金", user_id="1000000001", dry_run=True)
+    assert res1.status == "ok"
+    assert res1.data["entries"][0]["原幣金額"] == 225.0
+    assert res1.data["entries"][0]["明細說明"] == "75×3"
+    assert "NT$225（75×3）" in res1.reply_text
+
+    # 2) Multi-price single entry with existing detail "2份" -> merges to "2份 150+235" without nesting
+    monkeypatch.setattr(
+        bk,
+        "_call_gemini",
+        lambda **kwargs: (
+            {
+                "intent": "bookkeeping",
+                "entries": [
+                    {
+                        "品項": "晚餐",
+                        "原幣金額": 380,
+                        "金額算式": "150+235",
+                        "付款方式": "現金",
+                        "分類": "家庭/餐飲/晚餐",
+                        "必要性": "必要日常支出",
+                        "明細說明": "2份",
+                    }
+                ],
+            },
+            "gemini-3.8-flash",
+        ),
+    )
+    res2 = bk.handle_text("晚餐2份150+235現金", user_id="1000000001", dry_run=True)
+    assert res2.status == "ok"
+    assert res2.data["entries"][0]["原幣金額"] == 385.0
+    assert res2.data["entries"][0]["明細說明"] == "2份 150+235"
+    assert "NT$385（2份 150+235）" in res2.reply_text
+
+    # 3) update_last with 金額算式 overrides miscalculated 原幣金額
+    monkeypatch.setattr(
+        bk,
+        "_call_gemini",
+        lambda **kwargs: (
+            {
+                "intent": "update_last",
+                "fields": {"金額算式": "75*4", "原幣金額": 290},
+            },
+            "gemini-3.8-flash",
+        ),
+    )
+    res3 = bk.handle_text("上一筆改成 75*4", user_id="1000000001", dry_run=True)
+    assert res3.status == "ok"
+    assert "300" in res3.reply_text
+    assert "75×4" in res3.reply_text
+
