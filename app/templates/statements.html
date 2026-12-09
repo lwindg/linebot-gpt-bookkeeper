@@ -1738,10 +1738,15 @@
     document.getElementById('histBankSelect').addEventListener('change', loadCreditCardHistory);
     document.getElementById('btnReloadHistory').addEventListener('click', loadCreditCardHistory);
 
+    window.addEventListener("bookkeeper:ledger-changed", async () => {
+      await Promise.all([loadInvoices(), loadCandidates()]);
+    });
+
     (async function init() {
       await loadAccountOptions();
       await Promise.all([loadInvoices(), loadCandidates(), loadStatements(), loadCreditCardHistory()]);
     })();
   </script>
+  {% include "_quick_book_widget.html" %}
 </body>
 </html>

@@ -12,7 +12,8 @@ from zoneinfo import ZoneInfo
 
 from flask import Flask, jsonify, render_template, request, send_file
 
-from app.quick_api_app import create_quick_api_blueprint
+from app.assistant_cli import _ASSISTANT_LAST_CREATED_KEY, _lock_snapshot
+from app.quick_api_app import _bool_flag, _detect_image_mime, create_quick_api_blueprint
 from app.services.automation_settings import (
     delete_recurring_rule,
     get_pdf_password_status,
@@ -23,15 +24,21 @@ from app.services.automation_settings import (
     update_statement_source_enabled,
     upsert_recurring_rule,
 )
-from app.services.fast_bookkeeper import _load_allowed_categories
+from app.services.fast_bookkeeper import FastBookkeeper, _load_allowed_categories
 from app.services.gmail_scanner import GmailExpenseScanner
 from app.services.invoice_importer import InvoiceImporter, decode_csv_bytes
+from app.services.kv_store import KVStore
 from app.services.local_ledger import LocalLedger, get_default_scope, list_reporting_scopes
+from app.services.lock_service import LockService
+from app.services.project_options import get_project_options
 from app.services.report_renderer import render_report_png
 from app.services.statement_pdf_runner import DEFAULT_TELEGRAM_CHAT_ID, StatementPdfRunner
-from app.shared.payment_resolver import _get_canonical_methods
+from app.shared.payment_resolver import _get_canonical_methods, normalize_payment_method
+from app.shared.project_resolver import resolve_best_project, sort_projects_for_display
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
+COMMON_CURRENCIES = ["TWD", "JPY", "USD", "EUR", "KRW", "HKD", "GBP", "THB"]
+MAX_BOOKKEEP_IMAGE_BYTES = 15 * 1024 * 1024
 ALLOWED_NECESSITIES = [
     "必要日常支出",
     "想吃想買但合理",
@@ -619,6 +626,292 @@ def create_dashboard_app(
             return jsonify(res)
         except Exception as exc:
             return jsonify({"status": "error", "message": str(exc)}), 400
+
+    # ------------------------------------------------------------------
+    # Tailnet-only Quick Bookkeeping Widget APIs
+    # ------------------------------------------------------------------
+
+    def _bookkeep_user_id() -> str:
+        return (os.getenv("TELEGRAM_CHAT_ID") or DEFAULT_TELEGRAM_CHAT_ID).strip() or DEFAULT_TELEGRAM_CHAT_ID
+
+    def _safe_locks(user_id: str) -> dict[str, str | None]:
+        try:
+            snap = _lock_snapshot(LockService(user_id))
+            return {
+                "project": snap.get("project"),
+                "payment": snap.get("payment"),
+                "currency": snap.get("currency"),
+            }
+        except Exception:
+            return {"project": None, "payment": None, "currency": None}
+
+    def _safe_has_undo(user_id: str) -> bool:
+        try:
+            cached = KVStore().get(_ASSISTANT_LAST_CREATED_KEY.format(user_id=user_id))
+            tx_ids = cached.get("transaction_ids") if isinstance(cached, dict) else []
+            return bool(tx_ids)
+        except Exception:
+            return False
+
+    def _format_bookkeep_payload(res, *, user_id: str, dry_run: bool = False) -> dict:
+        payload = res.to_dict()
+        ledger_changed = (not dry_run) and (
+            res.status == "created"
+            or (res.intent in ("undo", "update_last", "advance_settle") and res.status == "ok")
+        )
+        payload["locks"] = _safe_locks(user_id)
+        payload["has_undo"] = _safe_has_undo(user_id)
+        payload["ledger_changed"] = ledger_changed
+        return payload
+
+    @app.get("/api/bookkeep/status")
+    def api_bookkeep_status():
+        user_id = _bookkeep_user_id()
+        force_refresh = _bool_flag(request.args.get("refresh"), False)
+        projects: list[str] = []
+        try:
+            opts, _err = get_project_options(KVStore(), force_refresh=force_refresh)
+            if opts:
+                projects.extend(opts)
+        except Exception:
+            pass
+        if not projects:
+            try:
+                ledger_opts = _ledger().list_filter_options(scope="all")
+                projects.extend(ledger_opts.get("projects") or [])
+            except Exception:
+                pass
+        deduped = sorted(set(p for p in projects if str(p).strip()))
+        recent_dated, undated = sort_projects_for_display(
+            deduped,
+            today=datetime.now(TAIPEI_TZ).date(),
+            max_dated=4,
+        )
+        payments = [m for m in _get_canonical_methods() if m != "N/A"]
+        return jsonify(
+            {
+                "status": "ok",
+                "locks": _safe_locks(user_id),
+                "has_undo": _safe_has_undo(user_id),
+                "projects": recent_dated + undated,
+                "recent_dated": recent_dated,
+                "payments": payments,
+                "currencies": COMMON_CURRENCIES,
+            }
+        )
+
+    @app.post("/api/bookkeep/text")
+    def api_bookkeep_text():
+        user_id = _bookkeep_user_id()
+        body = request.get_json(silent=True) or {}
+        text = str(body.get("text") or "").strip()
+        dry_run = _bool_flag(body.get("dry_run"), False)
+        if not text:
+            return jsonify({"status": "clarify", "reply_text": "請輸入記帳內容。"}), 400
+
+        lower = text.lower()
+        if lower in ("/help", "help"):
+            return jsonify(
+                {
+                    "status": "ok",
+                    "intent": "help",
+                    "reply_text": (
+                        "📒 快速記帳指令與用法：\n"
+                        "• 直接輸入口語記帳：例如「午餐 180 狗卡」「昨天全聯 450 現金」\n"
+                        "• 直接貼上收據截圖（Cmd/Ctrl+V）或拖曳圖片上傳\n"
+                        "• 修改上一筆：「上一筆改 200」「上一筆付款改現金」\n"
+                        "• /status — 查看目前鎖定狀態\n"
+                        "• /unlock — 解除所有鎖定\n"
+                        "• /undo — 撤銷上一筆記帳"
+                    ),
+                    "locks": _safe_locks(user_id),
+                    "has_undo": _safe_has_undo(user_id),
+                    "ledger_changed": False,
+                }
+            )
+        if lower == "/status":
+            locks = _safe_locks(user_id)
+            lines = ["📌 目前鎖定狀態："]
+            for label, key in [("專案", "project"), ("付款方式", "payment"), ("幣別", "currency")]:
+                if locks.get(key):
+                    lines.append(f"• {label}：{locks[key]}")
+            if len(lines) == 1:
+                lines = ["ℹ️ 目前沒有任何鎖定（專案：日常）。"]
+            return jsonify(
+                {
+                    "status": "ok",
+                    "intent": "lock_status",
+                    "reply_text": "\n".join(lines),
+                    "locks": locks,
+                    "has_undo": _safe_has_undo(user_id),
+                    "ledger_changed": False,
+                }
+            )
+        if lower == "/unlock":
+            try:
+                LockService(user_id).remove_all_locks()
+            except Exception as exc:
+                return jsonify({"status": "error", "reply_text": f"❌ 解除鎖定失敗：{exc}"}), 500
+            return jsonify(
+                {
+                    "status": "ok",
+                    "intent": "lock_clear",
+                    "reply_text": "🔓 已解除所有鎖定。",
+                    "locks": _safe_locks(user_id),
+                    "has_undo": _safe_has_undo(user_id),
+                    "ledger_changed": False,
+                }
+            )
+        if lower == "/undo":
+            try:
+                res = FastBookkeeper()._exec_undo(
+                    user_id=user_id,
+                    transcript="",
+                    used_model="direct",
+                    dry_run=dry_run,
+                )
+            except Exception as exc:
+                return jsonify({"status": "error", "reply_text": f"❌ 撤銷失敗：{exc}"}), 500
+            return jsonify(_format_bookkeep_payload(res, user_id=user_id, dry_run=dry_run))
+
+        try:
+            res = FastBookkeeper().handle_text(text, user_id=user_id, dry_run=dry_run)
+        except Exception as exc:
+            return jsonify({"status": "error", "reply_text": f"❌ 處理失敗：{exc}"}), 500
+        return jsonify(_format_bookkeep_payload(res, user_id=user_id, dry_run=dry_run))
+
+    @app.post("/api/bookkeep/image")
+    def api_bookkeep_image():
+        user_id = _bookkeep_user_id()
+        caption = str(request.form.get("caption") or "").strip()
+        dry_run = _bool_flag(request.form.get("dry_run"), False)
+        upload = request.files.get("image") or request.files.get("file")
+        if upload is None:
+            return jsonify({"status": "error", "reply_text": "未收到圖片檔案。"}), 400
+        img_bytes = upload.read()
+        if not img_bytes:
+            return jsonify({"status": "error", "reply_text": "收到的圖片是空的。"}), 400
+        if len(img_bytes) > MAX_BOOKKEEP_IMAGE_BYTES:
+            return jsonify({"status": "error", "reply_text": "圖片檔案過大（上限 15MB）。"}), 400
+
+        mime = _detect_image_mime(upload.filename, request.form.get("mime") or upload.mimetype)
+        try:
+            res = FastBookkeeper().handle_image(
+                img_bytes,
+                mime_type=mime,
+                user_id=user_id,
+                caption=caption,
+                dry_run=dry_run,
+            )
+        except Exception as exc:
+            return jsonify({"status": "error", "reply_text": f"❌ 圖片辨識失敗：{exc}"}), 500
+        return jsonify(_format_bookkeep_payload(res, user_id=user_id, dry_run=dry_run))
+
+    @app.post("/api/bookkeep/lock")
+    def api_bookkeep_lock():
+        user_id = _bookkeep_user_id()
+        body = request.get_json(silent=True) or {}
+        lock = LockService(user_id)
+
+        clear = str(body.get("clear") or "").strip().lower()
+        if clear == "all":
+            lock.remove_all_locks()
+            return jsonify(
+                {
+                    "status": "ok",
+                    "intent": "lock_clear",
+                    "reply_text": "🔓 已解除所有鎖定",
+                    "locks": _safe_locks(user_id),
+                    "has_undo": _safe_has_undo(user_id),
+                    "ledger_changed": False,
+                }
+            )
+        if clear == "project":
+            lock.remove_project_lock()
+        elif clear == "payment":
+            lock.remove_payment_lock()
+        elif clear == "currency":
+            lock.remove_currency_lock()
+
+        changes: list[str] = []
+        cleared_labels: list[str] = []
+
+        if "project" in body:
+            raw_proj = str(body.get("project") or "").strip()
+            if not raw_proj or raw_proj == "日常":
+                lock.remove_project_lock()
+                cleared_labels.append("專案")
+            else:
+                resolved, err = lock.resolve_project_name(raw_proj)
+                if not resolved:
+                    opts, _ = get_project_options(KVStore())
+                    resolved = resolve_best_project(
+                        raw_proj,
+                        opts or [],
+                        today=datetime.now(TAIPEI_TZ).date(),
+                    )
+                if not resolved:
+                    return jsonify({"status": "error", "reply_text": err or f"找不到專案「{raw_proj}」"}), 400
+                lock.set_project_lock(resolved)
+                changes.append(f"專案 → {resolved}")
+
+        if "payment" in body:
+            raw_pay = str(body.get("payment") or "").strip()
+            if not raw_pay:
+                lock.remove_payment_lock()
+                cleared_labels.append("付款方式")
+            else:
+                norm = normalize_payment_method(raw_pay)
+                canonical = set(_get_canonical_methods())
+                if canonical and norm not in canonical:
+                    return jsonify({"status": "error", "reply_text": f"無效付款方式：{raw_pay}"}), 400
+                lock.set_payment_lock(norm)
+                changes.append(f"付款 → {norm}")
+
+        if "currency" in body:
+            raw_cur = str(body.get("currency") or "").strip().upper()
+            if not raw_cur:
+                lock.remove_currency_lock()
+                cleared_labels.append("幣別")
+            else:
+                lock.set_currency_lock(raw_cur)
+                changes.append(f"幣別 → {raw_cur}")
+
+        if clear in ("project", "payment", "currency"):
+            clear_map = {"project": "專案", "payment": "付款方式", "currency": "幣別"}
+            if clear_map[clear] not in cleared_labels:
+                cleared_labels.append(clear_map[clear])
+
+        parts: list[str] = []
+        if changes:
+            parts.append("🔒 已鎖定：" + "；".join(changes))
+        if cleared_labels:
+            parts.append("🔓 已解除：" + "、".join(cleared_labels))
+        reply = "\n".join(parts) if parts else "🔓 已更新鎖定狀態"
+        return jsonify(
+            {
+                "status": "ok",
+                "intent": "lock_set" if changes else "lock_clear",
+                "reply_text": reply,
+                "locks": _safe_locks(user_id),
+                "has_undo": _safe_has_undo(user_id),
+                "ledger_changed": False,
+            }
+        )
+
+    @app.post("/api/bookkeep/undo")
+    def api_bookkeep_undo():
+        user_id = _bookkeep_user_id()
+        try:
+            res = FastBookkeeper()._exec_undo(
+                user_id=user_id,
+                transcript="",
+                used_model="direct",
+                dry_run=False,
+            )
+        except Exception as exc:
+            return jsonify({"status": "error", "reply_text": f"❌ 撤銷失敗：{exc}"}), 500
+        return jsonify(_format_bookkeep_payload(res, user_id=user_id, dry_run=False))
 
     return app
 

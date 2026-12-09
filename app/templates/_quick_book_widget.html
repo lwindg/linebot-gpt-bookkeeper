@@ -1,0 +1,1095 @@
+<!-- Floating Quick Bookkeeping Widget (Tailnet-only, shared across dashboard pages) -->
+<style>
+  .toast { bottom: 84px !important; }
+
+  .qb-fab {
+    position: fixed;
+    right: 22px;
+    bottom: 22px;
+    z-index: 1200;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 18px;
+    border-radius: 999px;
+    background: linear-gradient(135deg, #0284c7, #0369a1);
+    color: #f8fafc;
+    border: 1px solid rgba(56, 189, 248, 0.7);
+    box-shadow: 0 10px 28px rgba(2, 132, 199, 0.42), 0 2px 8px rgba(0, 0, 0, 0.45);
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: transform 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+  }
+  .qb-fab:hover {
+    transform: translateY(-2px);
+    background: linear-gradient(135deg, #0ea5e9, #0284c7);
+    box-shadow: 0 14px 32px rgba(14, 165, 233, 0.48), 0 4px 12px rgba(0, 0, 0, 0.5);
+  }
+  .qb-fab:active { transform: translateY(0); }
+  .qb-fab-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: #fbbf24;
+    box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.35);
+    display: none;
+  }
+  .qb-fab.has-lock .qb-fab-dot { display: inline-block; }
+
+  .qb-panel {
+    position: fixed;
+    right: 22px;
+    bottom: 82px;
+    z-index: 1200;
+    width: 400px;
+    max-width: calc(100vw - 24px);
+    height: 560px;
+    max-height: calc(100vh - 108px);
+    background: var(--surface, #131c31);
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    border-radius: 18px;
+    box-shadow: 0 22px 54px rgba(0, 0, 0, 0.62);
+    display: none;
+    flex-direction: column;
+    overflow: hidden;
+    color: var(--text, #f8fafc);
+  }
+  .qb-panel.open { display: flex; }
+
+  .qb-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 12px 14px;
+    background: var(--surface-2, #1b2742);
+    border-bottom: 1px solid var(--border, #263554);
+    flex-shrink: 0;
+  }
+  .qb-title-wrap { min-width: 0; }
+  .qb-title {
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 1.25;
+  }
+  .qb-sub {
+    font-size: 11.5px;
+    color: var(--muted, #94a3b8);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .qb-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .qb-icon-btn {
+    background: rgba(11, 17, 32, 0.55);
+    color: var(--text, #f8fafc);
+    border: 1px solid var(--border, #263554);
+    border-radius: 9px;
+    padding: 5px 8px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    line-height: 1.2;
+  }
+  .qb-icon-btn:hover:not(:disabled) {
+    background: var(--surface, #131c31);
+    border-color: var(--sky, #38bdf8);
+  }
+  .qb-icon-btn.active {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: var(--sky, #38bdf8);
+    color: #7dd3fc;
+  }
+  .qb-icon-btn.lock-on {
+    border-color: rgba(251, 191, 36, 0.7);
+    color: #fde68a;
+  }
+  .qb-icon-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .qb-lock-strip {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 7px 12px;
+    background: rgba(11, 17, 32, 0.52);
+    border-bottom: 1px solid var(--border, #263554);
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+  .qb-lock-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(251, 191, 36, 0.14);
+    border: 1px solid rgba(251, 191, 36, 0.45);
+    color: #fde68a;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .qb-lock-pill button {
+    border: none;
+    background: transparent;
+    color: #fde68a;
+    padding: 0 2px;
+    font-size: 12px;
+    cursor: pointer;
+    line-height: 1;
+  }
+  .qb-lock-pill button:hover { color: #fff; background: transparent; }
+  .qb-lock-empty {
+    color: var(--muted, #94a3b8);
+    font-size: 12px;
+  }
+  .qb-lock-link {
+    margin-left: auto;
+    background: transparent;
+    border: none;
+    color: var(--sky, #38bdf8);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 4px;
+    cursor: pointer;
+  }
+  .qb-lock-link:hover { text-decoration: underline; background: transparent; border-color: transparent; }
+
+  .qb-lock-drawer {
+    display: none;
+    padding: 10px 12px;
+    background: #0f172a;
+    border-bottom: 1px solid var(--border, #263554);
+    flex-shrink: 0;
+    font-size: 12.5px;
+  }
+  .qb-lock-drawer.open { display: block; }
+  .qb-recent-projects {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 9px;
+  }
+  .qb-proj-chip {
+    background: var(--surface-2, #1b2742);
+    color: var(--text, #f8fafc);
+    border: 1px solid var(--border, #263554);
+    border-radius: 999px;
+    padding: 3px 9px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .qb-proj-chip:hover { border-color: var(--sky, #38bdf8); }
+  .qb-proj-chip.active {
+    background: rgba(16, 185, 129, 0.2);
+    border-color: var(--emerald, #10b981);
+    color: #6ee7b7;
+  }
+  .qb-lock-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 7px;
+    margin-bottom: 8px;
+  }
+  .qb-lock-field { display: flex; flex-direction: column; gap: 3px; }
+  .qb-lock-field.full { grid-column: 1 / -1; }
+  .qb-lock-field label {
+    font-size: 11px;
+    color: var(--muted, #94a3b8);
+    font-weight: 600;
+  }
+  .qb-lock-field select {
+    padding: 6px 8px;
+    font-size: 12.5px;
+    border-radius: 8px;
+    background: var(--surface, #131c31);
+    color: var(--text, #f8fafc);
+    border: 1px solid var(--border, #263554);
+    width: 100%;
+  }
+  .qb-lock-btns {
+    display: flex;
+    gap: 7px;
+    justify-content: flex-end;
+  }
+  .qb-lock-btns button {
+    padding: 5px 10px;
+    font-size: 12px;
+    border-radius: 8px;
+  }
+
+  .qb-messages {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    background: rgba(11, 17, 32, 0.35);
+    position: relative;
+  }
+  .qb-welcome {
+    background: var(--surface-2, #1b2742);
+    border: 1px solid var(--border, #263554);
+    border-radius: 14px;
+    padding: 11px 12px;
+    font-size: 12.5px;
+    color: var(--muted, #94a3b8);
+  }
+  .qb-welcome strong { color: var(--text, #f8fafc); }
+  .qb-examples {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .qb-example-chip {
+    background: rgba(56, 189, 248, 0.12);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 999px;
+    padding: 3px 9px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .qb-example-chip:hover {
+    background: rgba(56, 189, 248, 0.24);
+  }
+
+  .qb-msg {
+    display: flex;
+    flex-direction: column;
+    max-width: 88%;
+  }
+  .qb-msg.user { align-self: flex-end; align-items: flex-end; }
+  .qb-msg.bot { align-self: flex-start; align-items: flex-start; }
+
+  .qb-bubble {
+    padding: 9px 12px;
+    border-radius: 14px;
+    font-size: 13px;
+    line-height: 1.48;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .qb-msg.user .qb-bubble {
+    background: #0369a1;
+    color: #f8fafc;
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    border-bottom-right-radius: 4px;
+  }
+  .qb-msg.bot .qb-bubble {
+    background: var(--surface-2, #1b2742);
+    color: var(--text, #f8fafc);
+    border: 1px solid var(--border, #263554);
+    border-bottom-left-radius: 4px;
+  }
+  .qb-msg.bot.st-created .qb-bubble {
+    border-color: rgba(16, 185, 129, 0.55);
+    background: rgba(16, 185, 129, 0.11);
+  }
+  .qb-msg.bot.st-clarify .qb-bubble {
+    border-color: rgba(251, 191, 36, 0.55);
+    background: rgba(251, 191, 36, 0.1);
+  }
+  .qb-msg.bot.st-error .qb-bubble {
+    border-color: rgba(251, 113, 133, 0.6);
+    background: rgba(251, 113, 133, 0.12);
+  }
+  .qb-thumb {
+    max-width: 190px;
+    max-height: 150px;
+    border-radius: 9px;
+    display: block;
+    margin-bottom: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+  }
+  .qb-msg-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 3px;
+    font-size: 11px;
+    color: var(--subtle, #64748b);
+  }
+  .qb-inline-undo {
+    background: rgba(251, 113, 133, 0.14);
+    color: #fda4af;
+    border: 1px solid rgba(251, 113, 133, 0.45);
+    border-radius: 999px;
+    padding: 1px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .qb-inline-undo:hover { background: rgba(251, 113, 133, 0.25); }
+
+  .qb-drop-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(2, 132, 199, 0.22);
+    backdrop-filter: blur(2px);
+    border: 2px dashed var(--sky, #38bdf8);
+    border-radius: 16px;
+    z-index: 20;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 6px;
+    color: #e0f2fe;
+    font-weight: 700;
+    font-size: 15px;
+    pointer-events: none;
+  }
+  .qb-panel.drag-over .qb-drop-overlay { display: flex; }
+
+  .qb-attach-bar {
+    display: none;
+    align-items: center;
+    gap: 9px;
+    padding: 8px 12px;
+    background: rgba(15, 23, 42, 0.85);
+    border-top: 1px solid var(--border, #263554);
+    flex-shrink: 0;
+  }
+  .qb-attach-bar.show { display: flex; }
+  .qb-attach-bar img {
+    width: 44px;
+    height: 44px;
+    object-fit: cover;
+    border-radius: 8px;
+    border: 1px solid var(--border, #263554);
+  }
+  .qb-attach-info {
+    flex: 1;
+    min-width: 0;
+    font-size: 12px;
+  }
+  .qb-attach-name {
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .qb-attach-sub { color: var(--muted, #94a3b8); font-size: 11px; }
+
+  .qb-composer {
+    padding: 9px 10px 8px;
+    background: var(--surface-2, #1b2742);
+    border-top: 1px solid var(--border, #263554);
+    flex-shrink: 0;
+  }
+  .qb-input-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 7px;
+  }
+  .qb-input-row textarea {
+    flex: 1;
+    resize: none;
+    min-height: 38px;
+    max-height: 100px;
+    padding: 8px 10px;
+    border-radius: 11px;
+    background: var(--bg, #0b1120);
+    color: var(--text, #f8fafc);
+    border: 1px solid var(--border, #263554);
+    font-family: inherit;
+    font-size: 13.5px;
+    line-height: 1.4;
+    outline: none;
+  }
+  .qb-input-row textarea:focus { border-color: var(--sky, #38bdf8); }
+  .qb-send-btn {
+    background: #0284c7;
+    color: #fff;
+    border: 1px solid #38bdf8;
+    border-radius: 11px;
+    padding: 8px 13px;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    height: 38px;
+    flex-shrink: 0;
+  }
+  .qb-send-btn:hover:not(:disabled) { background: #0369a1; }
+  .qb-send-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .qb-attach-btn {
+    background: var(--bg, #0b1120);
+    color: var(--text, #f8fafc);
+    border: 1px solid var(--border, #263554);
+    border-radius: 11px;
+    width: 38px;
+    height: 38px;
+    padding: 0;
+    font-size: 16px;
+    cursor: pointer;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .qb-attach-btn:hover { border-color: var(--sky, #38bdf8); }
+
+  .qb-foot-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--subtle, #64748b);
+  }
+  .qb-dry-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    color: var(--muted, #94a3b8);
+    user-select: none;
+  }
+  .qb-dry-label input {
+    width: 13px;
+    height: 13px;
+    margin: 0;
+    padding: 0;
+    accent-color: #fbbf24;
+  }
+
+  @media (max-width: 520px) {
+    .qb-fab { right: 14px; bottom: 14px; padding: 10px 15px; }
+    .qb-panel { right: 12px; bottom: 70px; width: calc(100vw - 24px); height: 72vh; }
+  }
+</style>
+
+<button type="button" class="qb-fab" id="qbFab" title="開啟快速記帳視窗 (Cmd/Ctrl+K)">
+  <span>📒</span>
+  <span>快速記帳</span>
+  <span class="qb-fab-dot" title="目前有啟用鎖定"></span>
+</button>
+
+<section class="qb-panel" id="qbPanel" aria-label="快速記帳視窗">
+  <div class="qb-drop-overlay">
+    <div style="font-size:28px">🧾</div>
+    <div>放開即可附加收據圖片</div>
+  </div>
+
+  <div class="qb-header">
+    <div class="qb-title-wrap">
+      <div class="qb-title">📒 快速記帳</div>
+      <div class="qb-sub">Gemini Flash · 與 Telegram 同步</div>
+    </div>
+    <div class="qb-head-actions">
+      <button type="button" class="qb-icon-btn" id="qbBtnLock" title="專案／付款／幣別鎖定">🔒 鎖定</button>
+      <button type="button" class="qb-icon-btn" id="qbBtnUndo" title="撤銷上一筆記帳" disabled>↩️ 撤銷</button>
+      <button type="button" class="qb-icon-btn" id="qbBtnClearChat" title="清除畫面對話紀錄">🧹</button>
+      <button type="button" class="qb-icon-btn" id="qbBtnClose" title="收合 (Esc)">✕</button>
+    </div>
+  </div>
+
+  <div class="qb-lock-strip" id="qbLockStrip">
+    <span class="qb-lock-empty">載入鎖定狀態…</span>
+  </div>
+
+  <div class="qb-lock-drawer" id="qbLockDrawer">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+      <span style="color:var(--muted,#94a3b8);font-weight:600;font-size:11.5px">🏔️ 最近行程快速鎖定</span>
+      <button type="button" class="qb-icon-btn" id="qbBtnRefreshProj" title="重新從 Notion 同步專案清單">🔄 更新專案</button>
+    </div>
+    <div class="qb-recent-projects" id="qbRecentProjects"></div>
+    <div class="qb-lock-grid">
+      <div class="qb-lock-field full">
+        <label for="qbLockProject">專案鎖定</label>
+        <select id="qbLockProject"><option value="">（不鎖定 · 預設日常）</option></select>
+      </div>
+      <div class="qb-lock-field">
+        <label for="qbLockPayment">付款方式鎖定</label>
+        <select id="qbLockPayment"><option value="">（不鎖定）</option></select>
+      </div>
+      <div class="qb-lock-field">
+        <label for="qbLockCurrency">幣別鎖定</label>
+        <select id="qbLockCurrency"><option value="">（不鎖定 · TWD）</option></select>
+      </div>
+    </div>
+    <div class="qb-lock-btns">
+      <button type="button" class="qb-icon-btn" id="qbBtnUnlockAll">🔓 解除全部</button>
+      <button type="button" class="qb-send-btn" id="qbBtnApplyLock" style="height:auto;padding:5px 12px;font-size:12px">套用鎖定</button>
+    </div>
+  </div>
+
+  <div class="qb-messages" id="qbMessages"></div>
+
+  <div class="qb-attach-bar" id="qbAttachBar">
+    <img id="qbAttachThumb" alt="收據預覽" />
+    <div class="qb-attach-info">
+      <div class="qb-attach-name" id="qbAttachName"></div>
+      <div class="qb-attach-sub" id="qbAttachSub">可補充備註（例如付款方式／代墊）後按送出</div>
+    </div>
+    <button type="button" class="qb-icon-btn" id="qbBtnRemoveAttach" title="移除圖片">✕</button>
+  </div>
+
+  <div class="qb-composer">
+    <input type="file" id="qbFileInput" accept="image/*" style="display:none" />
+    <div class="qb-input-row">
+      <button type="button" class="qb-attach-btn" id="qbBtnAttach" title="上傳收據圖片（也支援 Cmd/Ctrl+V 貼上或拖曳）">🖼️</button>
+      <textarea id="qbInput" rows="1" placeholder="輸入記帳、改上一筆，或 Cmd+V 貼上收據截圖…"></textarea>
+      <button type="button" class="qb-send-btn" id="qbBtnSend">送出</button>
+    </div>
+    <div class="qb-foot-row">
+      <span>Enter 送出 · Cmd+V 貼圖 · Cmd+K 開關</span>
+      <label class="qb-dry-label" title="開啟後只解析預覽，不實際寫入 Notion">
+        <input type="checkbox" id="qbDryRun" />
+        <span>🧪 僅預覽</span>
+      </label>
+    </div>
+  </div>
+</section>
+
+<script>
+(function initQuickBookWidget() {
+  const STORAGE_KEY = "bookkeeper_qb_messages_v1";
+  const OPEN_KEY = "bookkeeper_qb_open_v1";
+  const MAX_SAVED_MSGS = 30;
+
+  const fab = document.getElementById("qbFab");
+  const panel = document.getElementById("qbPanel");
+  const btnLock = document.getElementById("qbBtnLock");
+  const btnUndo = document.getElementById("qbBtnUndo");
+  const btnClearChat = document.getElementById("qbBtnClearChat");
+  const btnClose = document.getElementById("qbBtnClose");
+  const lockStrip = document.getElementById("qbLockStrip");
+  const lockDrawer = document.getElementById("qbLockDrawer");
+  const recentProjectsEl = document.getElementById("qbRecentProjects");
+  const selProject = document.getElementById("qbLockProject");
+  const selPayment = document.getElementById("qbLockPayment");
+  const selCurrency = document.getElementById("qbLockCurrency");
+  const btnRefreshProj = document.getElementById("qbBtnRefreshProj");
+  const btnUnlockAll = document.getElementById("qbBtnUnlockAll");
+  const btnApplyLock = document.getElementById("qbBtnApplyLock");
+  const messagesEl = document.getElementById("qbMessages");
+  const attachBar = document.getElementById("qbAttachBar");
+  const attachThumb = document.getElementById("qbAttachThumb");
+  const attachName = document.getElementById("qbAttachName");
+  const btnRemoveAttach = document.getElementById("qbBtnRemoveAttach");
+  const fileInput = document.getElementById("qbFileInput");
+  const btnAttach = document.getElementById("qbBtnAttach");
+  const inputEl = document.getElementById("qbInput");
+  const btnSend = document.getElementById("qbBtnSend");
+  const dryRunEl = document.getElementById("qbDryRun");
+
+  const qbState = {
+    open: false,
+    busy: false,
+    statusLoaded: false,
+    locks: { project: null, payment: null, currency: null },
+    hasUndo: false,
+    projects: [],
+    recentDated: [],
+    payments: [],
+    currencies: ["TWD", "JPY", "USD", "EUR", "KRW", "HKD", "GBP", "THB"],
+    pendingFile: null,
+    pendingPreviewUrl: null,
+    messages: [],
+  };
+
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[c]));
+  }
+
+  function nowTimeStr() {
+    const d = new Date();
+    return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+  }
+
+  function loadSavedMessages() {
+    try {
+      const raw = sessionStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) qbState.messages = arr.slice(-MAX_SAVED_MSGS);
+      }
+    } catch (_) {}
+  }
+
+  function saveMessages() {
+    try {
+      const serializable = qbState.messages.slice(-MAX_SAVED_MSGS).map((m) => ({
+        role: m.role,
+        text: m.text,
+        status: m.status || "",
+        time: m.time || "",
+        hasImage: Boolean(m.hasImage),
+        canUndo: Boolean(m.canUndo),
+      }));
+      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(serializable));
+    } catch (_) {}
+  }
+
+  function clearAllInlineUndo() {
+    for (const m of qbState.messages) m.canUndo = false;
+  }
+
+  function renderMessages() {
+    if (!qbState.messages.length) {
+      messagesEl.innerHTML = `
+        <div class="qb-welcome">
+          <strong>跟 Telegram 一樣直接記帳 👇</strong><br/>
+          支援口語文字、改上一筆、代墊、鎖定切換，以及<strong>直接貼上收據截圖（Cmd/Ctrl+V）</strong>或拖曳圖片上傳。
+          <div class="qb-examples">
+            <button type="button" class="qb-example-chip" data-ex="午餐 180 狗卡">午餐 180 狗卡</button>
+            <button type="button" class="qb-example-chip" data-ex="全聯 450 現金">全聯 450 現金</button>
+            <button type="button" class="qb-example-chip" data-ex="上一筆改 200">上一筆改 200</button>
+            <button type="button" class="qb-example-chip" data-ex="/status">/status</button>
+          </div>
+        </div>
+      `;
+      messagesEl.querySelectorAll(".qb-example-chip").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          inputEl.value = chip.dataset.ex || "";
+          autoResizeInput();
+          inputEl.focus();
+        });
+      });
+      return;
+    }
+
+    messagesEl.innerHTML = qbState.messages.map((m, idx) => {
+      const statusCls = m.role === "bot" && m.status ? ` st-${esc(m.status)}` : "";
+      const imgHtml = m.thumbUrl
+        ? `<img class="qb-thumb" src="${m.thumbUrl}" alt="收據圖片" />`
+        : (m.hasImage && m.role === "user" ? `<div style="font-size:11.5px;opacity:0.85;margin-bottom:3px">🖼️ [收據圖片]</div>` : "");
+      const undoBtn = (m.role === "bot" && m.canUndo && qbState.hasUndo && !qbState.busy)
+        ? `<button type="button" class="qb-inline-undo" data-undo-idx="${idx}">↩️ 撤銷此筆</button>`
+        : "";
+      return `
+        <div class="qb-msg ${esc(m.role)}${statusCls}">
+          <div class="qb-bubble">${imgHtml}${esc(m.text)}</div>
+          <div class="qb-msg-meta">
+            <span>${esc(m.time || "")}</span>
+            ${undoBtn}
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    messagesEl.querySelectorAll(".qb-inline-undo").forEach((b) => {
+      b.addEventListener("click", () => runUndo());
+    });
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  function addMessage(msg) {
+    qbState.messages.push(msg);
+    if (qbState.messages.length > MAX_SAVED_MSGS) {
+      qbState.messages = qbState.messages.slice(-MAX_SAVED_MSGS);
+    }
+    saveMessages();
+    renderMessages();
+  }
+
+  function renderLocks() {
+    const l = qbState.locks || {};
+    const activeEntries = [
+      l.project ? { key: "project", icon: "🏔️", label: l.project } : null,
+      l.payment ? { key: "payment", icon: "💳", label: l.payment } : null,
+      l.currency ? { key: "currency", icon: "💱", label: l.currency } : null,
+    ].filter(Boolean);
+
+    const hasLock = activeEntries.length > 0;
+    fab.classList.toggle("has-lock", hasLock);
+    btnLock.classList.toggle("lock-on", hasLock);
+    btnUndo.disabled = qbState.busy || !qbState.hasUndo;
+
+    if (!hasLock) {
+      lockStrip.innerHTML = `
+        <span class="qb-lock-empty">🔓 無鎖定（預設日常）</span>
+        <button type="button" class="qb-lock-link" id="qbQuickLockToggle">切換鎖定 ▾</button>
+      `;
+    } else {
+      lockStrip.innerHTML = activeEntries.map((item) => `
+        <span class="qb-lock-pill">
+          <span>${item.icon} ${esc(item.label)}</span>
+          <button type="button" data-clear-lock="${item.key}" title="解除${item.key}鎖定">×</button>
+        </span>
+      `).join("") + `<button type="button" class="qb-lock-link" id="qbQuickLockToggle">調整 ▾</button>`;
+    }
+
+    const quickToggle = document.getElementById("qbQuickLockToggle");
+    if (quickToggle) quickToggle.addEventListener("click", () => toggleLockDrawer());
+    lockStrip.querySelectorAll("[data-clear-lock]").forEach((btn) => {
+      btn.addEventListener("click", () => updateLock({ clear: btn.dataset.clearLock }));
+    });
+
+    // Sync dropdown selections and recent project chips
+    renderLockDrawerOptions();
+  }
+
+  function renderLockDrawerOptions() {
+    const l = qbState.locks || {};
+    const recent = qbState.recentDated || [];
+    if (recent.length) {
+      recentProjectsEl.innerHTML = recent.map((p) => `
+        <button type="button" class="qb-proj-chip ${l.project === p ? "active" : ""}" data-quick-proj="${esc(p)}">
+          ${l.project === p ? "✅ " : ""}${esc(p)}
+        </button>
+      `).join("");
+      recentProjectsEl.querySelectorAll("[data-quick-proj]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const target = btn.dataset.quickProj;
+          if (l.project === target) updateLock({ clear: "project" });
+          else updateLock({ project: target });
+        });
+      });
+    } else {
+      recentProjectsEl.innerHTML = `<span style="color:var(--subtle,#64748b);font-size:11.5px">尚無近期日期專案</span>`;
+    }
+
+    const projList = Array.from(new Set([...(qbState.projects || []), ...(l.project ? [l.project] : [])]));
+    selProject.innerHTML = `<option value="">（不鎖定 · 預設日常）</option>` +
+      projList.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("");
+    selProject.value = l.project || "";
+
+    const payList = Array.from(new Set([...(qbState.payments || []), ...(l.payment ? [l.payment] : [])]));
+    selPayment.innerHTML = `<option value="">（不鎖定）</option>` +
+      payList.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("");
+    selPayment.value = l.payment || "";
+
+    const curList = Array.from(new Set([...(qbState.currencies || []), ...(l.currency ? [l.currency] : [])]));
+    selCurrency.innerHTML = `<option value="">（不鎖定 · TWD）</option>` +
+      curList.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
+    selCurrency.value = l.currency || "";
+  }
+
+  async function fetchStatus(refresh = false) {
+    try {
+      const resp = await fetch(`/api/bookkeep/status${refresh ? "?refresh=1" : ""}`);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      qbState.statusLoaded = true;
+      qbState.locks = data.locks || { project: null, payment: null, currency: null };
+      qbState.hasUndo = Boolean(data.has_undo);
+      qbState.projects = data.projects || [];
+      qbState.recentDated = data.recent_dated || [];
+      qbState.payments = data.payments || [];
+      qbState.currencies = data.currencies || qbState.currencies;
+      renderLocks();
+      renderMessages();
+    } catch (_) {}
+  }
+
+  function setBusy(flag) {
+    qbState.busy = flag;
+    btnSend.disabled = flag;
+    btnUndo.disabled = flag || !qbState.hasUndo;
+    btnSend.textContent = flag ? "處理中…" : "送出";
+  }
+
+  function setPendingFile(file) {
+    clearPendingFile();
+    if (!file) return;
+    if (!file.type || !file.type.startsWith("image/")) {
+      addMessage({ role: "bot", status: "clarify", text: "目前僅支援圖片檔案（PNG / JPG / WEBP / HEIC）。", time: nowTimeStr() });
+      return;
+    }
+    qbState.pendingFile = file;
+    qbState.pendingPreviewUrl = URL.createObjectURL(file);
+    attachThumb.src = qbState.pendingPreviewUrl;
+    const kb = Math.max(1, Math.round(file.size / 1024));
+    attachName.textContent = `${file.name || "剪貼簿收據圖片"} (${kb} KB)`;
+    attachBar.classList.add("show");
+    inputEl.focus();
+  }
+
+  function clearPendingFile() {
+    qbState.pendingFile = null;
+    if (qbState.pendingPreviewUrl) {
+      URL.revokeObjectURL(qbState.pendingPreviewUrl);
+      qbState.pendingPreviewUrl = null;
+    }
+    attachBar.classList.remove("show");
+    fileInput.value = "";
+  }
+
+  function notifyLedgerChanged(data) {
+    if (data && data.ledger_changed) {
+      window.dispatchEvent(new CustomEvent("bookkeeper:ledger-changed", { detail: data }));
+    }
+  }
+
+  function applyServerResult(data) {
+    if (data.locks) qbState.locks = data.locks;
+    if (typeof data.has_undo === "boolean") qbState.hasUndo = data.has_undo;
+
+    const status = data.status || "ok";
+    const isCreated = status === "created" && !dryRunEl.checked;
+    if (isCreated || data.intent === "undo") {
+      clearAllInlineUndo();
+    }
+    addMessage({
+      role: "bot",
+      status,
+      text: data.reply_text || "完成。",
+      time: nowTimeStr(),
+      canUndo: isCreated && qbState.hasUndo,
+    });
+    renderLocks();
+    notifyLedgerChanged(data);
+  }
+
+  async function sendCurrent() {
+    if (qbState.busy) return;
+    const text = inputEl.value.trim();
+    const file = qbState.pendingFile;
+    if (!text && !file) return;
+
+    const dryRun = Boolean(dryRunEl.checked);
+    const previewUrl = file ? URL.createObjectURL(file) : null;
+
+    addMessage({
+      role: "user",
+      text: text || "（上傳收據圖片辨識）",
+      time: nowTimeStr(),
+      hasImage: Boolean(file),
+      thumbUrl: previewUrl,
+    });
+
+    inputEl.value = "";
+    autoResizeInput();
+    clearPendingFile();
+    setBusy(true);
+
+    // Show temporary loading indicator
+    const loadingEl = document.createElement("div");
+    loadingEl.className = "qb-msg bot";
+    loadingEl.id = "qbLoadingBubble";
+    loadingEl.innerHTML = `<div class="qb-bubble" style="color:var(--muted,#94a3b8)">⏳ ${file ? "正在辨識收據並入帳…" : "正在解析並處理…"}</div>`;
+    messagesEl.appendChild(loadingEl);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+
+    try {
+      let resp;
+      if (file) {
+        const fd = new FormData();
+        fd.append("image", file, file.name || "receipt.png");
+        if (text) fd.append("caption", text);
+        if (dryRun) fd.append("dry_run", "true");
+        resp = await fetch("/api/bookkeep/image", { method: "POST", body: fd });
+      } else {
+        resp = await fetch("/api/bookkeep/text", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text, dry_run: dryRun }),
+        });
+      }
+      const data = await resp.json();
+      loadingEl.remove();
+      applyServerResult(data);
+    } catch (err) {
+      loadingEl.remove();
+      addMessage({
+        role: "bot",
+        status: "error",
+        text: `❌ 連線失敗：${err.message || err}`,
+        time: nowTimeStr(),
+      });
+    } finally {
+      setBusy(false);
+      renderMessages();
+      inputEl.focus();
+    }
+  }
+
+  async function updateLock(payload) {
+    if (qbState.busy) return;
+    setBusy(true);
+    try {
+      const resp = await fetch("/api/bookkeep/lock", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (data.locks) qbState.locks = data.locks;
+      if (typeof data.has_undo === "boolean") qbState.hasUndo = data.has_undo;
+      renderLocks();
+      addMessage({
+        role: "bot",
+        status: data.status || "ok",
+        text: data.reply_text || "已更新鎖定狀態",
+        time: nowTimeStr(),
+      });
+    } catch (err) {
+      addMessage({
+        role: "bot",
+        status: "error",
+        text: `❌ 更新鎖定失敗：${err.message || err}`,
+        time: nowTimeStr(),
+      });
+    } finally {
+      setBusy(false);
+      renderLocks();
+    }
+  }
+
+  async function runUndo() {
+    if (qbState.busy) return;
+    setBusy(true);
+    try {
+      const resp = await fetch("/api/bookkeep/undo", { method: "POST" });
+      const data = await resp.json();
+      applyServerResult(data);
+    } catch (err) {
+      addMessage({
+        role: "bot",
+        status: "error",
+        text: `❌ 撤銷失敗：${err.message || err}`,
+        time: nowTimeStr(),
+      });
+    } finally {
+      setBusy(false);
+      renderLocks();
+    }
+  }
+
+  function togglePanel(forceOpen) {
+    const next = typeof forceOpen === "boolean" ? forceOpen : !qbState.open;
+    qbState.open = next;
+    panel.classList.toggle("open", next);
+    try { sessionStorage.setItem(OPEN_KEY, next ? "1" : "0"); } catch (_) {}
+    if (next) {
+      fetchStatus(false);
+      setTimeout(() => inputEl.focus(), 40);
+    }
+  }
+
+  function toggleLockDrawer(forceOpen) {
+    const next = typeof forceOpen === "boolean" ? forceOpen : !lockDrawer.classList.contains("open");
+    lockDrawer.classList.toggle("open", next);
+    btnLock.classList.toggle("active", next);
+    if (next && !qbState.statusLoaded) fetchStatus(false);
+  }
+
+  function autoResizeInput() {
+    inputEl.style.height = "auto";
+    inputEl.style.height = Math.min(100, Math.max(38, inputEl.scrollHeight)) + "px";
+  }
+
+  // Events
+  fab.addEventListener("click", () => togglePanel());
+  btnClose.addEventListener("click", () => togglePanel(false));
+  btnLock.addEventListener("click", () => toggleLockDrawer());
+  btnUndo.addEventListener("click", () => runUndo());
+  btnClearChat.addEventListener("click", () => {
+    qbState.messages = [];
+    saveMessages();
+    renderMessages();
+  });
+  btnRefreshProj.addEventListener("click", async () => {
+    btnRefreshProj.disabled = true;
+    btnRefreshProj.textContent = "同步中…";
+    await fetchStatus(true);
+    btnRefreshProj.disabled = false;
+    btnRefreshProj.textContent = "🔄 更新專案";
+  });
+  btnApplyLock.addEventListener("click", async () => {
+    await updateLock({
+      project: selProject.value,
+      payment: selPayment.value,
+      currency: selCurrency.value,
+    });
+    toggleLockDrawer(false);
+  });
+  btnUnlockAll.addEventListener("click", async () => {
+    await updateLock({ clear: "all" });
+    toggleLockDrawer(false);
+  });
+
+  btnAttach.addEventListener("click", () => fileInput.click());
+  btnRemoveAttach.addEventListener("click", () => clearPendingFile());
+  fileInput.addEventListener("change", () => {
+    if (fileInput.files && fileInput.files[0]) setPendingFile(fileInput.files[0]);
+  });
+
+  btnSend.addEventListener("click", () => sendCurrent());
+  inputEl.addEventListener("input", autoResizeInput);
+  inputEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      sendCurrent();
+    }
+  });
+
+  // Paste image anywhere while panel is open
+  document.addEventListener("paste", (e) => {
+    if (!qbState.open) return;
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const file = item.getAsFile();
+        if (file) {
+          e.preventDefault();
+          setPendingFile(file);
+          return;
+        }
+      }
+    }
+  });
+
+  // Drag & drop receipt images onto panel
+  let dragDepth = 0;
+  panel.addEventListener("dragenter", (e) => {
+    e.preventDefault();
+    dragDepth += 1;
+    panel.classList.add("drag-over");
+  });
+  panel.addEventListener("dragover", (e) => {
+    e.preventDefault();
+  });
+  panel.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) panel.classList.remove("drag-over");
+  });
+  panel.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    panel.classList.remove("drag-over");
+    const files = e.dataTransfer && e.dataTransfer.files;
+    if (files && files[0]) setPendingFile(files[0]);
+  });
+
+  // Global shortcuts: Cmd/Ctrl+K toggles widget, Esc closes it
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      togglePanel();
+    } else if (e.key === "Escape" && qbState.open) {
+      togglePanel(false);
+    }
+  });
+
+  // Initialize
+  loadSavedMessages();
+  renderMessages();
+  fetchStatus(false);
+  try {
+    if (sessionStorage.getItem(OPEN_KEY) === "1") {
+      togglePanel(true);
+    }
+  } catch (_) {}
+})();
+</script>

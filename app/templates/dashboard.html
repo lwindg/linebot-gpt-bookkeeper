@@ -1016,10 +1016,16 @@
       loadTransactions();
     });
 
+    window.addEventListener("bookkeeper:ledger-changed", async () => {
+      await loadMeta();
+      await refreshAll();
+    });
+
     (async () => {
       await loadMeta();
       await refreshAll();
     })();
   </script>
+  {% include "_quick_book_widget.html" %}
 </body>
 </html>
