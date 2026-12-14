@@ -138,6 +138,14 @@
       white-space: pre-line;
     }
     .banner.err { background: rgba(251, 113, 133, 0.12); border-color: rgba(251, 113, 133, 0.4); }
+    .scan-status-bar {
+      display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 10px 14px; margin-bottom: 14px;
+      font-size: 12.5px; color: var(--muted);
+    }
+    .scan-status-item { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .scan-status-item strong { color: var(--text); font-weight: 600; }
     .toast {
       position: fixed; right: 20px; bottom: 20px;
       background: var(--surface-2); border: 1px solid var(--sky); color: var(--text);
@@ -164,7 +172,12 @@
         <label class="hint" style="display:inline-flex;align-items:center;gap:5px;">
           <input id="chkNotifyTg" type="checkbox" checked /> 對帳結果同步推送 @example_bot
         </label>
-        <select id="daysSelect">
+        <select id="gmailDaysSelect" title="Gmail 消費通知／電子發票掃描天數">
+          <option value="3">近 3 天消費信</option>
+          <option value="7" selected>近 7 天消費信</option>
+          <option value="14">近 14 天消費信</option>
+        </select>
+        <select id="daysSelect" title="月結 PDF 對帳單查詢天數">
           <option value="50" selected>近 50 天帳單</option>
           <option value="90">近 90 天帳單</option>
         </select>
@@ -172,13 +185,18 @@
       </div>
     </header>
 
+    <div id="gmailScanStatusBar" class="scan-status-bar">
+      <span class="hint">⏳ 載入上次 Gmail 掃描紀錄中…</span>
+    </div>
+
     <div id="runResultBanner" style="display:none;"></div>
 
     <section class="card">
       <div class="card-head">
         <div>
           <h2>🧾 第一層：雲端發票 CSV 匯入 ＆ 明細池 <span id="invCount" class="tag sky">0</span></h2>
-          <div class="hint">上傳「雲端發票／發票存摺」匯出的 CSV（或直接傳 CSV 給 @example_bot）：自動濾掉 0 元列、折扣扣回原商品、辨識已入帳與 Uber Eats 已含外送費，跨分類自動拆帳（同批次）</div>
+          <div class="hint">上傳「雲端發票／發票存摺」匯出的 CSV（或直接傳 CSV 給 @example_bot）：以發票號碼自動去重，重疊區間與已忽略發票會直接略過不重跑 AI</div>
+          <div id="invStatusHint" class="hint" style="margin-top:4px;color:var(--sky);"></div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <input id="invFileInput" type="file" accept=".csv,text/csv" style="font-size:13px;" />
@@ -211,7 +229,8 @@
           <h2>📩 待確認漏記清單 <span id="candCount" class="tag amber">0</span></h2>
           <div class="hint">來自雲端發票、每日 Gmail 消費通知與月結帳單未匹配項目；可勾選批次入帳，或單筆按「✅ 入帳」（與 Telegram 同步）</div>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button id="btnScanGmail" class="small amber" title="立即掃描近期 Gmail 消費通知與電子發票，並與帳本比對漏記">🔍 掃描 Gmail 消費信件</button>
           <button id="btnBatchBook" class="small primary">✅ 批次入帳所選</button>
           <button id="btnReloadCands" class="small">重新整理</button>
         </div>
@@ -225,7 +244,7 @@
               <th>來源</th>
               <th>品項 ＆ 說明</th>
               <th>付款方式</th>
-              <th>分類</th>
+              <th>分類 ＆ 專案</th>
               <th class="num">金額</th>
               <th style="text-align:right">操作</th>
             </tr>
@@ -346,6 +365,7 @@
     const MODE_DATA = {};
     const SELECTED_PAY = {};
     const SELECTED_MODE = {};
+    const CAND_EDITS = {}; // cid -> { item, category, necessity }
     const CHECKED_CANDS = new Set();
 
     let ACTIVE_REVIEW = null; // current statement details object
@@ -369,6 +389,131 @@
       if (n === null || n === undefined || Number.isNaN(Number(n))) return '—';
       const val = Math.round(Number(n));
       return (val < 0 ? '-NT$' : 'NT$') + Math.abs(val).toLocaleString();
+    }
+    function fmtIsoShort(iso) {
+      if (!iso) return '—';
+      const s = String(iso).trim();
+      if (s.length >= 16 && s[10] === 'T') return s.slice(0, 16).replace('T', ' ');
+      return s;
+    }
+    function fmtScanSource(src) {
+      const m = { web: '網頁手動', telegram: 'Telegram /scan', schedule: '每日排程', cli: 'CLI' };
+      return m[src] || src || '未知';
+    }
+    function renderGmailScanStatus(st) {
+      const bar = document.getElementById('gmailScanStatusBar');
+      if (!bar) return;
+      if (!st) {
+        bar.innerHTML = '<span class="hint">尚無 Gmail 掃描紀錄</span>';
+        return;
+      }
+      const lr = st.last_run;
+      let emailPart = '<span class="scan-status-item"><span class="tag muted">📩 消費／發票掃描</span> 尚無紀錄</span>';
+      if (lr && (lr.finished_at || lr.started_at)) {
+        const ranAt = fmtIsoShort(lr.finished_at || lr.started_at);
+        const srcLbl = fmtScanSource(lr.trigger_source) + (lr.inferred_from_seen ? '（舊紀錄推算）' : '');
+        const daysLbl = lr.days ? `近 ${lr.days} 天` : '';
+        const covAt = lr.latest_email_at ? fmtIsoShort(lr.latest_email_at) : fmtIsoShort(lr.window_end || lr.finished_at);
+        const covSubj = lr.latest_email_subject ? `（${esc(String(lr.latest_email_subject).slice(0, 28))}）` : '';
+        emailPart = `<span class="scan-status-item">` +
+          `<span class="tag sky">📩 消費／發票掃描</span>` +
+          `上次：<strong>${esc(ranAt)}</strong>（${esc(srcLbl)}${daysLbl ? ' · ' + esc(daysLbl) : ''}）` +
+          `｜涵蓋至：<strong>${esc(covAt)}</strong>${covSubj}` +
+          `</span>`;
+      }
+      const sl = st.statement_list || {};
+      let stmtPart = '<span class="scan-status-item"><span class="tag muted">💳 月結 PDF 帳單</span> 尚未檢查</span>';
+      if (sl.last_checked_at) {
+        const chkAt = fmtIsoShort(sl.last_checked_at);
+        const dLbl = sl.last_days ? `近 ${sl.last_days} 天` : '';
+        const latestLbl = sl.latest_email_at ? `｜最新帳單信：<strong>${esc(fmtIsoShort(sl.latest_email_at))}</strong>` : '';
+        stmtPart = `<span class="scan-status-item">` +
+          `<span class="tag emerald">💳 月結 PDF 帳單</span>` +
+          `上次檢查：<strong>${esc(chkAt)}</strong>${dLbl ? `（${esc(dLbl)}）` : ''}${latestLbl}` +
+          `</span>`;
+      }
+      bar.innerHTML = emailPart + stmtPart;
+    }
+    async function loadGmailStatus() {
+      try {
+        const res = await fetch('/api/gmail/status').then(r => r.json());
+        if (res && res.status === 'ok') {
+          renderGmailScanStatus(res);
+          return res;
+        }
+      } catch (e) {}
+      return null;
+    }
+    function buildGmailScanSummaryLines(res) {
+      const prev = res.previous_run;
+      const curr = res.current_run || {};
+      const lines = [];
+      if (prev && (prev.finished_at || prev.started_at)) {
+        const prevRan = fmtIsoShort(prev.finished_at || prev.started_at);
+        const prevCov = prev.latest_email_at ? fmtIsoShort(prev.latest_email_at) : fmtIsoShort(prev.window_end || prev.finished_at);
+        lines.push(`• 前次掃描：${prevRan}（${fmtScanSource(prev.trigger_source)}），涵蓋至 ${prevCov}`);
+      } else {
+        lines.push('• 前次掃描：無既有紀錄');
+      }
+      const winStart = fmtIsoShort(res.window_start || curr.window_start);
+      const winEnd = fmtIsoShort(res.window_end || curr.window_end);
+      const latestAt = fmtIsoShort(res.latest_email_at || curr.latest_email_at);
+      const latestSubj = (res.latest_email_subject || curr.latest_email_subject || '').slice(0, 36);
+      lines.push(
+        `• 本次掃描（近 ${res.days} 天｜${winStart} ～ ${winEnd}）：` +
+        (latestAt !== '—' ? `最新信件 ${latestAt}` + (latestSubj ? `《${latestSubj}》` : '') : '此範圍內無符合條件信件')
+      );
+      const newCnt = (res.new_candidates || []).length;
+      lines.push(
+        `• 消費／發票信件：符合 ${res.total_listed ?? res.checked ?? 0} 封｜新檢查 ${res.checked ?? 0} 封（已掃過略過 ${res.skipped_seen ?? 0} 封）` +
+        `｜帳本已有 ${res.matched_existing ?? 0} 筆｜濾噪 ${res.skipped_noise ?? 0} 封｜新發現疑似漏記 ${newCnt} 筆`
+      );
+      return lines;
+    }
+    async function scanGmailExpenses({ silentBanner = false } = {}) {
+      const days = Number(document.getElementById('gmailDaysSelect').value || 7);
+      const btn = document.getElementById('btnScanGmail');
+      const orig = btn ? btn.textContent : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '掃描消費信中…';
+      }
+      try {
+        const resp = await fetch('/api/gmail/scan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ days }),
+        });
+        const res = await resp.json();
+        if (!resp.ok || res.status !== 'ok') {
+          throw new Error(res.message || res.error || '掃描失敗');
+        }
+        if (res.scan_status) renderGmailScanStatus(res.scan_status);
+        else await loadGmailStatus();
+        await loadCandidates();
+        if (!silentBanner) {
+          const banner = document.getElementById('runResultBanner');
+          banner.style.display = 'block';
+          banner.className = 'banner';
+          banner.textContent = `✅ Gmail 消費／發票信件掃描完成！\n` + buildGmailScanSummaryLines(res).join('\n');
+          const newCnt = (res.new_candidates || []).length;
+          showToast(newCnt > 0 ? `🔔 新發現 ${newCnt} 筆疑似漏記！` : '✅ 消費信掃描完成，無新增漏記');
+        }
+        return res;
+      } catch (e) {
+        if (!silentBanner) {
+          const banner = document.getElementById('runResultBanner');
+          banner.style.display = 'block';
+          banner.className = 'banner err';
+          banner.textContent = '❌ Gmail 消費信件掃描失敗：' + e.message;
+        }
+        throw e;
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
+      }
     }
     function parseModes(entriesJson) {
       if (!entriesJson) return null;
@@ -445,9 +590,201 @@
       }
       return '';
     }
+    function inferTxTypeFromCategory(cat) {
+      const c = String(cat || '').trim();
+      if (c === '系統/提款') return '提款';
+      if (c === '系統/轉帳' || c === '系統/換匯' || c === '系統/繳卡費') return '轉帳';
+      if (c.startsWith('收入/')) return '收入';
+      return '支出';
+    }
+    function getCandDraft(cid) {
+      return CAND_EDITS[cid] || {};
+    }
+    function updateCandDraft(cid, patch) {
+      CAND_EDITS[cid] = Object.assign({}, CAND_EDITS[cid] || {}, patch);
+    }
+    function buildCatSelect(cid, currentCat) {
+      const cur = ((CAND_EDITS[cid] && CAND_EDITS[cid].category) || currentCat || '家庭/雜項').trim();
+      const opts = [...CATEGORIES];
+      if (cur && !opts.includes(cur)) opts.unshift(cur);
+      return `<select id="cand-cat-${cid}" onchange="onCandCategoryChange(${cid}, this.value)" style="padding:4px 8px;font-size:12.5px;max-width:170px;">` +
+        opts.map(v => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(v)}</option>`).join('') +
+        `</select>`;
+    }
+    function buildNecSelect(cid, currentCat, currentNec) {
+      const tx = inferTxTypeFromCategory(currentCat);
+      const isExpense = tx === '支出';
+      const validExpenseNecs = NECESSITIES.filter(n => n !== 'N/A');
+      const rawNec = ((CAND_EDITS[cid] && CAND_EDITS[cid].necessity) || currentNec || '').trim();
+      const cur = isExpense
+        ? (rawNec && rawNec !== 'N/A' ? rawNec : (validExpenseNecs[0] || '必要日常支出'))
+        : 'N/A';
+      const opts = isExpense ? [...validExpenseNecs] : ['N/A'];
+      if (cur && !opts.includes(cur)) opts.push(cur);
+      const badgeCls = tx === '支出' ? 'sky' : (tx === '收入' ? 'emerald' : 'muted');
+      return `<div style="display:flex;gap:4px;align-items:center;margin-top:4px;">` +
+        `<span id="cand-tx-badge-${cid}" class="tag ${badgeCls}" style="font-size:11px;padding:1px 6px;">${esc(tx)}</span>` +
+        `<select id="cand-nec-${cid}" onchange="updateCandDraft(${cid}, { necessity: this.value })" ${isExpense ? '' : 'disabled'} style="padding:3px 6px;font-size:11.5px;max-width:130px;${isExpense ? '' : 'opacity:0.6;'}">` +
+        opts.map(v => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(v)}</option>`).join('') +
+        `</select></div>`;
+    }
+    function buildProjSelect(cid, currentProj) {
+      const cur = ((CAND_EDITS[cid] && CAND_EDITS[cid].project) || currentProj || '日常').trim() || '日常';
+      const opts = [...PROJECTS];
+      if (cur && !opts.includes(cur)) opts.unshift(cur);
+      return `<div style="display:flex;gap:4px;align-items:center;margin-top:4px;">` +
+        `<span class="hint" style="font-size:11px;">📁</span>` +
+        `<select id="cand-proj-${cid}" onchange="updateCandDraft(${cid}, { project: this.value })" style="padding:3px 6px;font-size:11.5px;max-width:150px;">` +
+        opts.map(v => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(v)}</option>`).join('') +
+        `</select></div>`;
+    }
+    function flashElement(el) {
+      if (!el) return;
+      el.style.transition = 'box-shadow 0.25s, border-color 0.25s';
+      el.style.borderColor = 'var(--sky)';
+      el.style.boxShadow = '0 0 0 2px rgba(56, 189, 248, 0.35)';
+      setTimeout(() => {
+        el.style.boxShadow = '';
+        el.style.borderColor = '';
+      }, 1400);
+    }
+    window.suggestCandWithAI = async function(cid, btnEl) {
+      const btn = btnEl || document.getElementById(`cand-ai-btn-${cid}`);
+      const itemEl = document.getElementById(`cand-item-${cid}`);
+      const itemVal = (itemEl ? itemEl.value : '').trim();
+      if (!itemVal) {
+        showToast('請先填寫品項內容再讓 AI 分類');
+        if (itemEl) itemEl.focus();
+        return;
+      }
+      const origText = btn ? btn.textContent : '✨ AI';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '推測中…';
+      }
+      try {
+        const pay = getSelectedPay(cid, 'cand');
+        const resp = await fetch('/api/candidates/' + cid + '/suggest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ item: itemVal, payment_method: pay }),
+        });
+        const res = await resp.json();
+        if (!resp.ok || res.status !== 'ok' || !res.suggestion) {
+          throw new Error(res.message || res.error || 'AI 推測失敗');
+        }
+        const s = res.suggestion;
+        if (s.item && itemEl) {
+          itemEl.value = s.item;
+          updateCandDraft(cid, { item: s.item });
+        }
+        const catEl = document.getElementById(`cand-cat-${cid}`);
+        if (s.category && catEl) {
+          if (!Array.from(catEl.options).some(o => o.value === s.category)) {
+            catEl.add(new Option(s.category, s.category));
+          }
+          catEl.value = s.category;
+          onCandCategoryChange(cid, s.category);
+          flashElement(catEl);
+        }
+        const necEl = document.getElementById(`cand-nec-${cid}`);
+        if (s.necessity && necEl && !necEl.disabled) {
+          if (!Array.from(necEl.options).some(o => o.value === s.necessity)) {
+            necEl.add(new Option(s.necessity, s.necessity));
+          }
+          necEl.value = s.necessity;
+          updateCandDraft(cid, { necessity: s.necessity });
+          flashElement(necEl);
+        }
+        const projEl = document.getElementById(`cand-proj-${cid}`);
+        if (s.project && projEl) {
+          if (!Array.from(projEl.options).some(o => o.value === s.project)) {
+            projEl.add(new Option(s.project, s.project));
+          }
+          projEl.value = s.project;
+          updateCandDraft(cid, { project: s.project });
+          flashElement(projEl);
+        }
+        if (s.payment_method) {
+          const payEl = document.getElementById(`cand-pay-${cid}`);
+          if (payEl && !Array.from(payEl.options).some(o => o.value === s.payment_method)) {
+            payEl.add(new Option(s.payment_method, s.payment_method));
+          }
+          syncPaySelect(cid, s.payment_method);
+          flashElement(payEl);
+        }
+        const hintEl = document.getElementById(`cand-ai-hint-${cid}`);
+        if (hintEl) {
+          const bits = [`✨ AI：${s.category}`, `專案「${s.project}」`];
+          if (s.payment_method) bits.push(`付款「${s.payment_method}」`);
+          if (s.reason) bits.push(`（${s.reason}）`);
+          hintEl.textContent = bits.join(' · ');
+        }
+        showToast(`✨ AI 已套用：${s.category} · 專案「${s.project}」` + (s.payment_method ? ` · ${s.payment_method}` : ''));
+      } catch (e) {
+        showToast('❌ ' + e.message);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
+      }
+    };
+    window.onCandCategoryChange = function(cid, catVal) {
+      const tx = inferTxTypeFromCategory(catVal);
+      const isExpense = tx === '支出';
+      const necEl = document.getElementById(`cand-nec-${cid}`);
+      const badgeEl = document.getElementById(`cand-tx-badge-${cid}`);
+      const validExpenseNecs = NECESSITIES.filter(n => n !== 'N/A');
+      let nextNec = 'N/A';
+      if (isExpense) {
+        const prev = (CAND_EDITS[cid] && CAND_EDITS[cid].necessity) || (necEl ? necEl.value : '');
+        nextNec = (prev && prev !== 'N/A') ? prev : (validExpenseNecs[0] || '必要日常支出');
+      }
+      updateCandDraft(cid, { category: catVal, necessity: nextNec });
+      if (badgeEl) {
+        badgeEl.textContent = tx;
+        badgeEl.className = 'tag ' + (tx === '支出' ? 'sky' : (tx === '收入' ? 'emerald' : 'muted'));
+      }
+      if (necEl) {
+        const opts = isExpense ? validExpenseNecs : ['N/A'];
+        necEl.innerHTML = opts.map(v => `<option value="${esc(v)}" ${v === nextNec ? 'selected' : ''}>${esc(v)}</option>`).join('');
+        necEl.value = nextNec;
+        necEl.disabled = !isExpense;
+        necEl.style.opacity = isExpense ? '' : '0.6';
+      }
+    };
+    window.onCandItemInput = function(cid, val) {
+      updateCandDraft(cid, { item: val });
+    };
+    function buildCandBookPayload(cid, preferredPrefix) {
+      const pay = getSelectedPay(cid, preferredPrefix);
+      const bookMode = getSelectedMode(cid, preferredPrefix);
+      const body = {};
+      if (pay) body.payment_method = pay;
+      if (bookMode) body.book_mode = bookMode;
+      const itemEl = document.getElementById(`cand-item-${cid}`);
+      const catEl = document.getElementById(`cand-cat-${cid}`);
+      const necEl = document.getElementById(`cand-nec-${cid}`);
+      const projEl = document.getElementById(`cand-proj-${cid}`);
+      const draft = getCandDraft(cid);
+      const itemVal = (itemEl ? itemEl.value : (draft.item || '')).trim();
+      const catVal = (catEl ? catEl.value : (draft.category || '')).trim();
+      const necVal = (necEl ? necEl.value : (draft.necessity || '')).trim();
+      const projVal = (projEl ? projEl.value : (draft.project || '')).trim();
+      if (itemVal) body.item = itemVal;
+      if (catVal) {
+        body.category = catVal;
+        body.tx_type = inferTxTypeFromCategory(catVal);
+      }
+      if (necVal) body.necessity = necVal;
+      if (projVal) body.project = projVal;
+      return { pay, body };
+    }
     function markCandidateResolvedInUI(cid, resolution) {
       delete SELECTED_PAY[cid];
       delete SELECTED_MODE[cid];
+      delete CAND_EDITS[cid];
       CHECKED_CANDS.delete(Number(cid));
 
       // 1) Surgically update Layer 1 cell in-place (no table refresh, preserves scroll & all other selections!)
@@ -506,10 +843,12 @@
       }
       tb.innerHTML = list.map(c => {
         const isSelf = c.rule_mode === 'self_transfer' && c.target_account;
+        const isMulti = c.rule_mode === 'multi_split' && !!c.entries_json;
+        const canInlineEdit = !isSelf && !isMulti;
         const srcTag = isSelf
           ? '<span class="tag sky">🔁 自轉雙分錄</span>'
           : (c.source_kind === 'invoice_csv'
-            ? (c.rule_mode === 'multi_split' ? '<span class="tag emerald">🧾 發票自動拆帳</span>' : '<span class="tag emerald">🧾 雲端發票</span>')
+            ? (isMulti ? '<span class="tag emerald">🧾 發票自動拆帳</span>' : '<span class="tag emerald">🧾 雲端發票</span>')
             : (c.source_kind === 'statement_pdf' ? '<span class="tag amber">📑 月結帳單</span>' : '<span class="tag muted">📩 即時信件</span>'));
         const payHtml = isSelf
           ? `${esc(c.payment_method)} → ${esc(c.target_account)}`
@@ -522,18 +861,31 @@
           ? `${esc(c.currency)} ${Number(c.original_amount).toLocaleString()} (≈NT$${Math.round(c.twd_estimate || 0).toLocaleString()})`
           : `NT$${Math.round(c.original_amount || 0).toLocaleString()}`;
         const checkedAttr = CHECKED_CANDS.has(Number(c.id)) ? 'checked' : '';
+        const draft = getCandDraft(c.id);
+        const itemVal = draft.item !== undefined ? draft.item : (c.item || '');
+        const curCat = draft.category || c.category || '家庭/雜項';
+        const curProj = draft.project || c.project || '日常';
+        const itemCellHtml = canInlineEdit
+          ? `<div style="display:flex;gap:5px;align-items:center;">` +
+              `<input id="cand-item-${c.id}" type="text" value="${esc(itemVal)}" oninput="onCandItemInput(${c.id}, this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();suggestCandWithAI(${c.id});}" placeholder="輸入實際品項（按 Enter 由 AI 推測分類與專案）" style="padding:4px 8px;font-size:13px;font-weight:600;flex:1;min-width:155px;max-width:255px;" />` +
+              `<button id="cand-ai-btn-${c.id}" class="small amber" type="button" onclick="suggestCandWithAI(${c.id}, this)" title="依品項由 AI 自動推測分類、必要性、專案與付款方式（按 Enter 也可觸發）" style="white-space:nowrap;padding:4px 8px;">✨ AI</button>` +
+            `</div>` +
+            `<div class="hint" id="cand-ai-hint-${c.id}" style="color:var(--sky);margin-top:2px;"></div>` +
+            (initPreview ? `<div class="hint" id="cand-preview-${c.id}" style="margin-top:2px;">${esc(initPreview)}</div>` : '')
+          : `<strong>${esc(c.item)}</strong>` +
+            (modeHtml ? `<div style="margin-top:4px;">${modeHtml}</div>` : '') +
+            (initPreview ? `<div class="hint" id="cand-preview-${c.id}" style="margin-top:3px;">${esc(initPreview)}</div>` : '');
+        const catCellHtml = canInlineEdit
+          ? `${buildCatSelect(c.id, curCat)}${buildNecSelect(c.id, curCat, c.necessity)}${buildProjSelect(c.id, curProj)}`
+          : `<span class="tag muted">${esc(c.category)}</span>`;
         return `
           <tr id="cand-row-${c.id}">
             <td><input type="checkbox" class="cand-chk" value="${c.id}" ${checkedAttr} onchange="toggleCandCheck(${c.id}, this.checked)" /></td>
             <td style="white-space:nowrap;">${dtLabel}</td>
             <td>${srcTag}</td>
-            <td>
-              <strong>${esc(c.item)}</strong>
-              ${modeHtml ? `<div style="margin-top:4px;">${modeHtml}</div>` : ''}
-              ${initPreview ? `<div class="hint" id="cand-preview-${c.id}" style="margin-top:3px;">${esc(initPreview)}</div>` : ''}
-            </td>
+            <td>${itemCellHtml}</td>
             <td>${payHtml}</td>
-            <td><span class="tag muted">${esc(c.category)}</span></td>
+            <td>${catCellHtml}</td>
             <td class="num"><strong>${amt}</strong></td>
             <td style="text-align:right;white-space:nowrap;">
               <button class="small primary" onclick="bookCand(${c.id}, this, 'cand')">✅ 入帳</button>
@@ -551,8 +903,7 @@
     };
 
     window.bookCand = async function(cid, btn, prefix = 'cand') {
-      const pay = getSelectedPay(cid, prefix);
-      const bookMode = getSelectedMode(cid, prefix);
+      const { pay, body } = buildCandBookPayload(cid, prefix);
       if (pay === 'N/A') {
         if (!confirm('付款方式目前為 N/A（尚未選擇），確定直接入帳嗎？')) return;
       }
@@ -560,9 +911,6 @@
       btn.disabled = true;
       btn.textContent = '寫入中…';
       try {
-        const body = {};
-        if (pay) body.payment_method = pay;
-        if (bookMode) body.book_mode = bookMode;
         const resp = await fetch('/api/candidates/' + cid + '/book', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -625,11 +973,7 @@
       let failCount = 0;
       for (const cid of ids) {
         btn.textContent = `寫入中 (${okCount + failCount + 1}/${ids.length})…`;
-        const pay = getSelectedPay(cid, 'cand');
-        const bookMode = getSelectedMode(cid, 'cand');
-        const body = {};
-        if (pay) body.payment_method = pay;
-        if (bookMode) body.book_mode = bookMode;
+        const { body } = buildCandBookPayload(cid, 'cand');
         try {
           const resp = await fetch('/api/candidates/' + cid + '/book', {
             method: 'POST',
@@ -690,7 +1034,7 @@
         const list = res.statements || [];
         if (!list.length) {
           tb.innerHTML = '<tr><td colspan="7" class="hint">近 ' + esc(days) + ' 天內找不到啟用中的銀行／信用卡帳單 PDF。</td></tr>';
-          return;
+          return res;
         }
         tb.innerHTML = list.map(s => {
           const kindTag = s.kind === 'credit_card'
@@ -728,8 +1072,10 @@
               </td>
             </tr>`;
         }).join('');
+        return res;
       } catch (e) {
         tb.innerHTML = `<tr><td colspan="7" class="hint" style="color:var(--rose)">讀取失敗：${esc(e.message)}</td></tr>`;
+        return null;
       }
     }
 
@@ -1633,12 +1979,31 @@
       }
     }
 
+    function renderInvoiceImportStatus(st, shownCount) {
+      const el = document.getElementById('invStatusHint');
+      if (!el) return;
+      if (!st || !st.total_stored) {
+        el.textContent = '尚無匯入紀錄';
+        return;
+      }
+      const parts = [];
+      if (st.last_imported_at) parts.push(`上次匯入：${fmtIsoShort(st.last_imported_at)}`);
+      if (st.min_date && st.max_date) {
+        parts.push(`已匯入發票日期範圍：${st.min_date} ～ ${st.max_date}`);
+      }
+      const shownNote = shownCount && st.total_stored > shownCount ? `（下表顯示最新 ${shownCount} 張）` : '';
+      parts.push(`池內累計 ${st.total_stored} 張${shownNote}`);
+      el.textContent = '📅 ' + parts.join(' ｜ ');
+    }
+
     async function loadInvoices() {
       const wrap = document.getElementById('invTableWrap');
       const prevScrollTop = wrap ? wrap.scrollTop : 0;
       const res = await fetch('/api/invoices').then(r => r.json());
       const list = res.invoices || [];
-      document.getElementById('invCount').textContent = list.length;
+      const st = res.import_status || null;
+      document.getElementById('invCount').textContent = (st && st.total_stored) ? st.total_stored : list.length;
+      renderInvoiceImportStatus(st, list.length);
       const tb = document.getElementById('invsTbody');
       if (!list.length) {
         tb.innerHTML = '<tr><td colspan="6" class="hint">尚無匯入的雲端發票，可於上方選擇 CSV 或直接傳檔給 @example_bot。</td></tr>';
@@ -1710,7 +2075,10 @@
         const resp = await fetch('/api/invoices/import', { method: 'POST', body: fd });
         const res = await resp.json();
         if (resp.ok && res.status === 'ok') {
-          let txt = `✅ 匯入完成！共 ${res.total_invoices} 張發票｜已入帳 ${res.matched_count} 張｜已含於外送訂單 ${res.included_platform_count} 張｜未入帳 ${res.unlogged_count} 張（新增待補記 ${res.candidates_created} 筆）`;
+          const skippedPart = res.skipped_existing_count > 0
+            ? `｜已匯過略過 ${res.skipped_existing_count} 張`
+            : '';
+          let txt = `✅ 匯入完成！CSV 共 ${res.total_invoices} 張發票${skippedPart}｜新比對已入帳 ${res.matched_count} 張｜已含於外送訂單 ${res.included_platform_count} 張｜未入帳 ${res.unlogged_count} 張（新增待補記 ${res.candidates_created} 筆）`;
           if (res.platform_alerts_count > 0) {
             txt += `\n⚠️ 另有 ${res.platform_alerts_count} 張外送平台費發票當天無對應訂單，請確認整筆外送是否漏記`;
           }
@@ -1731,9 +2099,47 @@
       }
     });
 
+    async function refreshAllGmail() {
+      const btn = document.getElementById('btnRefresh');
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '掃描 Gmail 中…';
+      const banner = document.getElementById('runResultBanner');
+      banner.style.display = 'block';
+      banner.className = 'banner';
+      banner.textContent = '⏳ 正在同時掃描近期 Gmail 消費／電子發票信件與月結帳單 PDF…';
+      try {
+        const [gmailRes, stmtRes] = await Promise.all([
+          scanGmailExpenses({ silentBanner: true }),
+          loadStatements(),
+        ]);
+        await loadGmailStatus();
+        const lines = buildGmailScanSummaryLines(gmailRes);
+        const stmtCnt = stmtRes && Array.isArray(stmtRes.statements) ? stmtRes.statements.length : 0;
+        const stmtLatest = stmtRes && stmtRes.scan_meta && stmtRes.scan_meta.latest_email_at
+          ? `（最新帳單信 ${fmtIsoShort(stmtRes.scan_meta.latest_email_at)}）`
+          : '';
+        lines.push(`• 月結帳單 PDF（近 ${document.getElementById('daysSelect').value} 天）：共找到 ${stmtCnt} 份${stmtLatest}`);
+        banner.className = 'banner';
+        banner.textContent = '✅ Gmail 消費信件 ＆ 月結帳單掃描完成！\n' + lines.join('\n');
+        const newCnt = (gmailRes.new_candidates || []).length;
+        showToast(newCnt > 0 ? `🔔 掃描完成，新發現 ${newCnt} 筆疑似漏記！` : '✅ Gmail 掃描完成');
+      } catch (e) {
+        banner.className = 'banner err';
+        banner.textContent = '❌ 重新掃描 Gmail 失敗：' + e.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    }
+
     document.getElementById('btnReloadCands').addEventListener('click', loadCandidates);
-    document.getElementById('btnRefresh').addEventListener('click', loadStatements);
-    document.getElementById('daysSelect').addEventListener('change', loadStatements);
+    document.getElementById('btnScanGmail').addEventListener('click', () => scanGmailExpenses());
+    document.getElementById('btnRefresh').addEventListener('click', refreshAllGmail);
+    document.getElementById('daysSelect').addEventListener('change', async () => {
+      await loadStatements();
+      await loadGmailStatus();
+    });
     document.getElementById('histPeriodSelect').addEventListener('change', loadCreditCardHistory);
     document.getElementById('histBankSelect').addEventListener('change', loadCreditCardHistory);
     document.getElementById('btnReloadHistory').addEventListener('click', loadCreditCardHistory);
@@ -1745,6 +2151,7 @@
     (async function init() {
       await loadAccountOptions();
       await Promise.all([loadInvoices(), loadCandidates(), loadStatements(), loadCreditCardHistory()]);
+      await loadGmailStatus();
     })();
   </script>
   {% include "_quick_book_widget.html" %}

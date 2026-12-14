@@ -51,6 +51,7 @@ from app.services.fast_bookkeeper import _load_allowed_categories, load_gemini_a
 from app.services.gmail_scanner import (
     GmailExpenseScanner,
     _gws_json,
+    _parse_gmail_message_time,
     format_candidate_message,
 )
 from app.services.kv_store import KVStore
@@ -526,6 +527,7 @@ class StatementPdfRunner:
                     continue
                 subject = hdrs.get("subject", "")
                 email_date = hdrs.get("date", "")
+                email_time = _parse_gmail_message_time(msg, email_date)
                 period = infer_period_from_metadata(subject, att["filename"], email_date)
                 notion_existing: list[dict[str, str]] = []
                 if src.get("kind") == "credit_card" and existing_notion:
@@ -548,6 +550,7 @@ class StatementPdfRunner:
                         "message_id": mid,
                         "subject": subject,
                         "email_date": email_date,
+                        "email_time": email_time,
                         "period": period,
                         "filename": att["filename"],
                         "attachment_id": att["attachment_id"],
@@ -566,6 +569,19 @@ class StatementPdfRunner:
             with ThreadPoolExecutor(max_workers=min(6, len(sources))) as ex:
                 for batch in ex.map(_fetch_for_source, sources):
                     results.extend(batch)
+
+        if not source_id:
+            try:
+                now_iso = datetime.now(TAIPEI_TZ).isoformat()
+                latest_stmt_time = max((str(r.get("email_time") or "") for r in results), default="")
+                self.ledger.set_meta("last_statement_list_at", now_iso)
+                self.ledger.set_meta("last_statement_list_days", str(max(1, int(days))))
+                self.ledger.set_meta("last_statement_list_count", str(len(results)))
+                if latest_stmt_time:
+                    self.ledger.set_meta("last_statement_latest_email_at", latest_stmt_time)
+            except Exception as exc:
+                logger.warning("Failed persisting statement list scan meta: %s", exc)
+
         return results
 
     def _download_attachment_bytes(self, message_id: str, attachment_id: str) -> bytes:

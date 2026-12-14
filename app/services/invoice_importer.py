@@ -338,10 +338,16 @@ class InvoiceImporter:
     ):
         self.ledger = LocalLedger(db_path)
         self.scanner = GmailExpenseScanner(db_path=self.ledger.db_path, api_key=api_key)
-        self.api_key = api_key or load_gemini_api_key()
+        self._api_key = api_key
         self.model = (model or os.getenv("FAST_BK_GMAIL_MODEL", "") or DEFAULT_GMAIL_MODEL).strip()
         self.fallback_model = (os.getenv("FAST_BK_GMAIL_FALLBACK", "") or FALLBACK_GMAIL_MODEL).strip()
         self._init_tables()
+
+    @property
+    def api_key(self) -> str:
+        if not self._api_key:
+            self._api_key = load_gemini_api_key()
+        return self._api_key
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.ledger.db_path))
@@ -651,6 +657,69 @@ class InvoiceImporter:
             return "大戶信用卡"
         return "N/A"
 
+    def get_import_status(self) -> dict[str, Any]:
+        """Return stored invoice date coverage and latest CSV import metadata."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt, MIN(date) AS min_date, MAX(date) AS max_date, MAX(imported_at) AS max_imp
+                FROM invoices
+                """
+            ).fetchone()
+            meta: dict[str, str] = {}
+            try:
+                for mr in conn.execute("SELECT key, value FROM sync_meta WHERE key LIKE 'last_invoice_import_%'").fetchall():
+                    meta[str(mr["key"])] = str(mr["value"] or "")
+            except sqlite3.OperationalError:
+                pass
+
+        def _int_or_none(k: str) -> int | None:
+            v = meta.get(k, "")
+            return int(v) if v.isdigit() else None
+
+        return {
+            "total_stored": int(row["cnt"] or 0) if row else 0,
+            "min_date": (row["min_date"] or "") if row else "",
+            "max_date": (row["max_date"] or "") if row else "",
+            "last_imported_at": meta.get("last_invoice_import_at") or ((row["max_imp"] or "") if row else ""),
+            "last_import_total": _int_or_none("last_invoice_import_total"),
+            "last_import_new": _int_or_none("last_invoice_import_new"),
+            "last_import_skipped": _int_or_none("last_invoice_import_skipped"),
+        }
+
+    def _load_existing_invoice_states(self, invoice_nos: list[str]) -> dict[str, dict[str, str]]:
+        if not invoice_nos:
+            return {}
+        states: dict[str, dict[str, str]] = {}
+        with self._connect() as conn:
+            placeholders = ",".join("?" for _ in invoice_nos)
+            for r in conn.execute(
+                f"SELECT invoice_no, match_status, match_note FROM invoices WHERE invoice_no IN ({placeholders})",
+                invoice_nos,
+            ).fetchall():
+                states[str(r["invoice_no"])] = {
+                    "match_status": str(r["match_status"] or ""),
+                    "match_note": str(r["match_note"] or ""),
+                    "candidate_status": "",
+                }
+            msg_ids = [f"inv:{no}" for no in invoice_nos]
+            for r in conn.execute(
+                f"""
+                SELECT message_id, status
+                FROM gmail_candidates
+                WHERE message_id IN ({placeholders})
+                ORDER BY id ASC
+                """,
+                msg_ids,
+            ).fetchall():
+                mid = str(r["message_id"] or "")
+                inv_no = mid[4:] if mid.startswith("inv:") else ""
+                if not inv_no:
+                    continue
+                entry = states.setdefault(inv_no, {"match_status": "", "match_note": "", "candidate_status": ""})
+                entry["candidate_status"] = str(r["status"] or "")
+        return states
+
     def import_csv(
         self,
         raw_text: str,
@@ -667,7 +736,9 @@ class InvoiceImporter:
 
         invoices = parse_invoice_csv(raw_text)
         now_iso = datetime.now(TAIPEI_TZ).isoformat()
+        existing_states = self._load_existing_invoice_states([inv["invoice_no"] for inv in invoices])
 
+        skipped_existing: list[dict[str, Any]] = []
         matched: list[dict[str, Any]] = []
         included_platform: list[dict[str, Any]] = []
         platform_alerts: list[dict[str, Any]] = []
@@ -675,9 +746,25 @@ class InvoiceImporter:
         created_candidates: list[dict[str, Any]] = []
 
         for inv in invoices:
+            prev = existing_states.get(inv["invoice_no"])
+            prev_status = (prev or {}).get("match_status", "")
+            prev_cand_status = (prev or {}).get("candidate_status", "")
+
+            # Already resolved (ignored/booked) or already matched in a previous import -> skip cleanly (0 tokens)
+            if prev_status in ("ignored", "booked", "matched_single", "matched_batch", "included_in_order") or prev_cand_status in ("ignored", "booked"):
+                inv["match_status"] = prev_status or prev_cand_status
+                inv["match_note"] = (prev or {}).get("match_note", "")
+                skipped_existing.append(inv)
+                continue
+
             status, note = self._match_invoice_against_ledger(inv)
             inv["match_status"] = status
             inv["match_note"] = note
+
+            # Previously imported & still unlogged, with an active pending candidate already in queue -> skip Gemini
+            if status == "unlogged" and prev is not None and prev_cand_status == "pending":
+                skipped_existing.append(inv)
+                continue
 
             if not dry_run:
                 with self._connect() as conn:
@@ -797,9 +884,21 @@ class InvoiceImporter:
                     cand["id"] = self.scanner.create_manual_candidate(cand)
                     created_candidates.append(cand)
 
+        new_count = len(invoices) - len(skipped_existing)
+        if not dry_run:
+            try:
+                self.ledger.set_meta("last_invoice_import_at", now_iso)
+                self.ledger.set_meta("last_invoice_import_total", str(len(invoices)))
+                self.ledger.set_meta("last_invoice_import_new", str(new_count))
+                self.ledger.set_meta("last_invoice_import_skipped", str(len(skipped_existing)))
+            except Exception as exc:
+                logger.warning("Failed persisting invoice import meta: %s", exc)
+
         return {
             "status": "ok" if not dry_run else "dry_run",
             "total_invoices": len(invoices),
+            "new_invoices_count": new_count,
+            "skipped_existing_count": len(skipped_existing),
             "matched_count": len(matched),
             "included_platform_count": len(included_platform),
             "platform_alerts_count": len(platform_alerts),
@@ -810,6 +909,7 @@ class InvoiceImporter:
             "platform_alerts": platform_alerts,
             "unlogged": unlogged,
             "created_candidates": created_candidates,
+            "import_status": self.get_import_status(),
         }
 
     def list_invoices(self, *, limit: int = 50) -> list[dict[str, Any]]:

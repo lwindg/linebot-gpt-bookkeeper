@@ -22,3 +22,23 @@ def test_detect_payment_method_supports_max_and_bitcoin_aliases() -> None:
     assert detect_payment_method("轉入 maicoin 2000") == "MAX"
     assert detect_payment_method("買幣 BTC 300") == "比特幣"
     assert detect_payment_method("定投 xbt 1000") == "比特幣"
+
+
+def test_stored_value_cards_canonical_and_safe_detection() -> None:
+    from app.shared.payment_resolver import _get_canonical_methods
+
+    methods = _get_canonical_methods()
+    assert "星巴克" in methods
+    assert "悠遊卡" in methods
+    assert "MOS 卡" in methods
+
+    assert normalize_payment_method("星巴克") == "星巴克"
+    assert normalize_payment_method("星巴克隨行卡") == "星巴克"
+    assert normalize_payment_method("悠遊卡") == "悠遊卡"
+    assert normalize_payment_method("MOS 卡") == "MOS 卡"
+    assert normalize_payment_method("摩斯卡") == "MOS 卡"
+
+    # Buying Starbucks paid with Line Pay must still detect Line Pay (not 星巴克)
+    assert detect_payment_method("今天買了星巴克咖啡花了150元 Line Pay") == "Line Pay"
+    assert detect_payment_method("星巴克隨行卡 140") == "星巴克"
+    assert detect_payment_method("搭捷運 悠遊卡 30") == "悠遊卡"

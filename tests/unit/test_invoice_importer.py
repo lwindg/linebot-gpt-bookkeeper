@@ -148,3 +148,71 @@ def test_invoice_importer_uber_inclusion_usd_and_multi_split_booking(tmp_path: P
     assert captured[0].日期 == "2026-12-02"
     assert captured[0].交易ID.startswith("20261202-1849")
     assert len({e.交易ID.rsplit("-", 1)[0] for e in captured}) == 1
+
+
+def test_overlapping_csv_reimport_skips_ignored_booked_pending_and_reports_status(tmp_path: Path, monkeypatch):
+    from app.dashboard_app import create_dashboard_app
+
+    db_path = tmp_path / "inv_reimport.db"
+    imp = InvoiceImporter(db_path=db_path, api_key="test-key")
+
+    csv_round1 = """消費時間,發票號碼,店家名稱,賣方統編,消費品項,單價,個數,小計,總計,備註
+2026/12/01 10:00:00,AA11111111,統一超商,22555003,A4影印,3,1,3,3,
+2026/12/02 12:00:00,BB22222222,全家便利商店,23060248,拿鐵,55,1,55,55,
+"""
+    gemini_calls = []
+
+    def fake_plan(inv):
+        gemini_calls.append(inv["invoice_no"])
+        return [
+            {
+                "品項": inv["items"][0]["name"],
+                "金額": float(inv["total"]),
+                "分類": "家庭/雜項",
+                "必要性": "必要日常支出",
+                "明細說明": "",
+                "is_discount": False,
+            }
+        ]
+
+    monkeypatch.setattr(imp, "_plan_entries_with_gemini", fake_plan)
+
+    r1 = imp.import_csv(csv_round1, dry_run=False, sync_ledger=False)
+    assert r1["total_invoices"] == 2
+    assert r1["skipped_existing_count"] == 0
+    assert r1["candidates_created"] == 2
+    assert gemini_calls == ["AA11111111", "BB22222222"]
+
+    # Ignore AA11111111; leave BB22222222 as pending
+    aa_cand = [c for c in r1["created_candidates"] if c["message_id"] == "inv:AA11111111"][0]
+    assert imp.scanner.ignore_candidate(aa_cand["id"])["status"] == "ok"
+
+    # Round 2 overlaps both AA & BB + adds one brand new CC33333333
+    csv_round2 = csv_round1 + "2026/12/05 18:00:00,CC33333333,星巴克,16097091,美式咖啡,115,1,115,115,\n"
+    gemini_calls.clear()
+
+    r2 = imp.import_csv(csv_round2, dry_run=False, sync_ledger=False)
+    assert r2["total_invoices"] == 3
+    assert r2["skipped_existing_count"] == 2  # AA (ignored) + BB (pending) both skipped!
+    assert r2["new_invoices_count"] == 1
+    assert r2["candidates_created"] == 1
+    assert gemini_calls == ["CC33333333"]  # 0 wasted Gemini calls on AA or BB!
+
+    # Verify AA11111111 kept its ignored status in DB (NOT overwritten to unlogged)
+    by_no = {x["invoice_no"]: x for x in imp.list_invoices(limit=20)}
+    assert by_no["AA11111111"]["match_status"] == "ignored"
+    assert by_no["CC33333333"]["match_status"] == "unlogged"
+
+    # Verify import_status and /api/invoices endpoint
+    st = imp.get_import_status()
+    assert st["total_stored"] == 3
+    assert st["min_date"] == "2026-12-01"
+    assert st["max_date"] == "2026-12-05"
+    assert st["last_imported_at"] != ""
+
+    dash = create_dashboard_app(db_path=db_path)
+    api_res = dash.test_client().get("/api/invoices")
+    assert api_res.status_code == 200
+    payload = api_res.get_json()
+    assert payload["import_status"]["total_stored"] == 3
+    assert payload["import_status"]["max_date"] == "2026-12-05"

@@ -111,10 +111,18 @@ aliases:
   円現金: 日圓現金
 
   # ==========================================================================
-  # Suica
+  # Suica / 儲值卡（星巴克、MOS 卡、悠遊卡）
   # ==========================================================================
   suica: Suica
   西瓜卡: Suica
+  悠遊卡: 悠遊卡
+  easycard: 悠遊卡
+  星巴克: 星巴克
+  星巴克隨行卡: 星巴克
+  隨行卡: 星巴克
+  "mos 卡": MOS 卡
+  mos卡: MOS 卡
+  摩斯卡: MOS 卡
 
   # ==========================================================================
   # MAX
@@ -153,6 +161,20 @@ detection_priority:
     canonical: Suica
   - alias: suica
     canonical: Suica
+  - alias: 悠遊卡
+    canonical: 悠遊卡
+  - alias: easycard
+    canonical: 悠遊卡
+  - alias: 星巴克隨行卡
+    canonical: 星巴克
+  - alias: 隨行卡
+    canonical: 星巴克
+  - alias: mos 卡
+    canonical: MOS 卡
+  - alias: mos卡
+    canonical: MOS 卡
+  - alias: 摩斯卡
+    canonical: MOS 卡
   - alias: 灰狗卡
     canonical: FlyGo 信用卡
   - alias: 灰狗
@@ -267,6 +289,9 @@ canonical_methods:
   - 華南紅
   - 日圓現金
   - Suica
+  - 悠遊卡
+  - 星巴克
+  - MOS 卡
   - MAX
   - 比特幣
   - N/A

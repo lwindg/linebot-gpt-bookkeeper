@@ -232,17 +232,36 @@ class TelegramBookkeeperBot:
         self.send_chat_action(chat_id, "typing")
         try:
             scanner = GmailExpenseScanner()
-            res = scanner.scan(days=days)
+            res = scanner.scan(days=days, trigger_source="telegram")
         except Exception as exc:
             logger.exception("Gmail scan failed")
             self.send_message(chat_id, f"❌ Gmail 掃描失敗：{exc}")
             return
 
+        def _fmt_ts(iso: str) -> str:
+            s = str(iso or "").strip()
+            return s[:16].replace("T", " ") if len(s) >= 16 and s[10] == "T" else (s or "—")
+
         pending = res.get("pending_candidates") or []
         new_cnt = len(res.get("new_candidates") or [])
+        prev = res.get("previous_run") or {}
+        prev_line = ""
+        if prev.get("finished_at") or prev.get("started_at"):
+            prev_ran = _fmt_ts(prev.get("finished_at") or prev.get("started_at"))
+            prev_cov = _fmt_ts(prev.get("latest_email_at") or prev.get("window_end") or prev.get("finished_at"))
+            prev_line = f"• 前次掃描：{prev_ran}（涵蓋至 {prev_cov}）\n"
+        latest_at = _fmt_ts(res.get("latest_email_at") or "")
+        latest_subj = str(res.get("latest_email_subject") or "").strip()[:30]
+        cov_line = (
+            f"• 本次涵蓋至：{latest_at}" + (f"《{latest_subj}》" if latest_subj else "") + "\n"
+            if latest_at != "—"
+            else ""
+        )
         summary = (
             f"🔍 Gmail 近 {days} 天掃描完成\n"
-            f"• 檢查新信：{res.get('checked', 0)} 封（已有紀錄 {res.get('matched_existing', 0)}、濾噪 {res.get('skipped_noise', 0)}）\n"
+            f"{prev_line}"
+            f"{cov_line}"
+            f"• 檢查新信：{res.get('checked', 0)} 封（略過已讀 {res.get('skipped_seen', 0)}、已有紀錄 {res.get('matched_existing', 0)}、濾噪 {res.get('skipped_noise', 0)}）\n"
             f"• 新發現疑似漏記：{new_cnt} 筆（待確認合計 {len(pending)} 筆）"
         )
         self.send_message(chat_id, summary)
@@ -460,9 +479,10 @@ class TelegramBookkeeperBot:
                     raw_bytes, _fpath = self.download_file(str(doc["file_id"]))
                     raw_text = decode_csv_bytes(raw_bytes)
                     res = InvoiceImporter().import_csv(raw_text, dry_run=False)
+                    skipped_s = f"｜⏭️ 已匯過略過 {res['skipped_existing_count']} 張" if res.get("skipped_existing_count") else ""
                     lines = [
                         f"🧾 雲端發票匯入完成（{fname or 'CSV'}）",
-                        f"• 共 {res['total_invoices']} 張｜✅ 已入帳 {res['matched_count']} 張｜🛵 已含於外送單 {res['included_platform_count']} 張",
+                        f"• 共 {res['total_invoices']} 張{skipped_s}｜✅ 已入帳 {res['matched_count']} 張｜🛵 已含於外送單 {res['included_platform_count']} 張",
                         f"• 🔔 疑似漏記：{res['unlogged_count']} 張（新增 {res['candidates_created']} 筆待確認）",
                     ]
                     for pa in res.get("platform_alerts") or []:

@@ -9,6 +9,7 @@ only truly unlogged candidates for 1-tap confirmation in Telegram.
 from __future__ import annotations
 
 import base64
+import io
 import json
 import logging
 import os
@@ -17,12 +18,14 @@ import sqlite3
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from html import unescape
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import requests
+from pypdf import PdfReader
 
 from app.assistant_cli import (
     _ASSISTANT_LAST_CREATED_KEY,
@@ -34,7 +37,10 @@ from app.services.fast_bookkeeper import _load_allowed_categories, load_gemini_a
 from app.services.kv_store import KVStore
 from app.services.local_ledger import LocalLedger
 from app.services.webhook_sender import send_multiple_webhooks, send_to_webhook
-from app.shared.payment_resolver import _get_canonical_methods
+from app.shared.category_resolver import resolve_category_input
+from app.shared.necessity_resolver import is_allowed_necessity
+from app.shared.payment_resolver import _get_canonical_methods, normalize_payment_method
+from app.shared.project_resolver import resolve_best_project, sort_projects_for_display
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +92,120 @@ _SKIP_BODY_MARKERS = (
     "PDF加密信件",
     "請您開啟附檔時：輸入預設密碼",
 )
+
+_EXPLICIT_AMOUNT_RE = re.compile(
+    r"(?:NT\$|\$|USD|JPY|EUR|台幣|(?:消費|交易|發票總?|應付|實付)?金額[：:\s]*[0-9,]+|總計[：:\s]*[0-9,]+)"
+)
+_INVOICE_PDF_NAME_HINTS = ("發票", "invoice", "receipt", "收據", "明細")
+_STATEMENT_PDF_EXCLUDE_HINTS = ("對帳單", "statement", "paymentslip", "繳款聯", "月結")
+
+
+def _parse_gmail_message_time(msg: dict[str, Any] | None, header_date: str = "") -> str:
+    """Return Asia/Taipei ISO-8601 timestamp from Gmail internalDate or Date header."""
+    if isinstance(msg, dict) and msg.get("internalDate"):
+        try:
+            ms = int(str(msg["internalDate"]).strip())
+            return datetime.fromtimestamp(ms / 1000.0, tz=TAIPEI_TZ).isoformat()
+        except Exception:
+            pass
+    if header_date:
+        try:
+            dt = parsedate_to_datetime(header_date)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=TAIPEI_TZ)
+            return dt.astimezone(TAIPEI_TZ).isoformat()
+        except Exception:
+            pass
+    return ""
+
+
+def _find_small_pdf_attachments(payload: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Find non-statement PDF attachments suitable for unencrypted e-invoice text extraction."""
+    found: list[dict[str, Any]] = []
+
+    def walk(part: dict[str, Any]) -> None:
+        filename = str(part.get("filename") or "").strip()
+        mime = str(part.get("mimeType") or "").lower()
+        body = part.get("body") or {}
+        att_id = str(body.get("attachmentId") or "").strip()
+        size = int(body.get("size") or 0)
+        fname_l = filename.lower()
+        if (
+            filename
+            and att_id
+            and (fname_l.endswith(".pdf") or mime == "application/pdf")
+            and (size <= 0 or size <= 2_500_000)
+            and not any(bad in fname_l for bad in _STATEMENT_PDF_EXCLUDE_HINTS)
+        ):
+            found.append(
+                {
+                    "filename": filename,
+                    "attachment_id": att_id,
+                    "size": size,
+                }
+            )
+        for sub in part.get("parts") or []:
+            if isinstance(sub, dict):
+                walk(sub)
+
+    walk(payload or {})
+    return found
+
+
+def extract_unencrypted_pdf_attachment_text(
+    message_id: str,
+    payload: dict[str, Any] | None,
+    *,
+    body_text: str = "",
+) -> str:
+    """Extract text from unencrypted e-invoice/receipt PDF attachments (e.g., TradeVan).
+
+    Encrypted PDFs are silently skipped without touching any password store.
+    """
+    pdfs = _find_small_pdf_attachments(payload)
+    if not pdfs:
+        return ""
+
+    body_has_amount = bool(_EXPLICIT_AMOUNT_RE.search(body_text or ""))
+    chunks: list[str] = []
+    for att in pdfs[:2]:
+        fname = att["filename"]
+        fname_l = fname.lower()
+        is_invoice_like = any(h in fname_l for h in _INVOICE_PDF_NAME_HINTS)
+        if body_has_amount and not is_invoice_like:
+            continue
+        try:
+            res = _gws_json(
+                [
+                    "gmail",
+                    "users",
+                    "messages",
+                    "attachments",
+                    "get",
+                    "--params",
+                    json.dumps({"userId": "me", "messageId": message_id, "id": att["attachment_id"]}),
+                ],
+                timeout=20,
+            )
+            data = str(res.get("data") or "")
+            if not data:
+                continue
+            raw = base64.urlsafe_b64decode(data + "==")
+            reader = PdfReader(io.BytesIO(raw))
+            if reader.is_encrypted:
+                continue
+            pages: list[str] = []
+            for page in reader.pages[:3]:
+                txt = (page.extract_text() or "").strip()
+                if txt:
+                    pages.append(txt)
+            joined = re.sub(r"\s+", " ", "\n".join(pages)).strip()
+            if joined:
+                chunks.append(f"[附件 PDF：{fname}]\n{joined[:1600]}")
+        except Exception as exc:
+            logger.debug("Skipping PDF attachment %s for %s: %s", fname, message_id, exc)
+            continue
+    return "\n".join(chunks)
 
 
 def _gws_env() -> dict[str, str]:
@@ -157,10 +277,16 @@ class GmailExpenseScanner:
         model: str | None = None,
     ):
         self.ledger = LocalLedger(db_path)
-        self.api_key = api_key or load_gemini_api_key()
+        self._api_key = api_key
         self.model = (model or os.getenv("FAST_BK_GMAIL_MODEL", "") or DEFAULT_GMAIL_MODEL).strip()
         self.fallback_model = (os.getenv("FAST_BK_GMAIL_FALLBACK", "") or FALLBACK_GMAIL_MODEL).strip()
         self._init_tables()
+
+    @property
+    def api_key(self) -> str:
+        if not self._api_key:
+            self._api_key = load_gemini_api_key()
+        return self._api_key
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.ledger.db_path))
@@ -176,8 +302,31 @@ class GmailExpenseScanner:
                     status TEXT,
                     subject TEXT,
                     sender TEXT,
+                    email_date TEXT,
                     scanned_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS gmail_scan_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at TEXT,
+                    finished_at TEXT,
+                    trigger_source TEXT DEFAULT 'cli',
+                    days INTEGER,
+                    window_start TEXT,
+                    window_end TEXT,
+                    total_listed INTEGER DEFAULT 0,
+                    checked INTEGER DEFAULT 0,
+                    skipped_seen INTEGER DEFAULT 0,
+                    skipped_noise INTEGER DEFAULT 0,
+                    matched_existing INTEGER DEFAULT 0,
+                    deduped INTEGER DEFAULT 0,
+                    new_candidates_count INTEGER DEFAULT 0,
+                    latest_email_at TEXT,
+                    latest_email_subject TEXT,
+                    oldest_email_at TEXT,
+                    rescan_seen INTEGER DEFAULT 0,
+                    status TEXT DEFAULT 'ok'
+                );
+                CREATE INDEX IF NOT EXISTS idx_gsr_finished ON gmail_scan_runs(finished_at);
                 CREATE TABLE IF NOT EXISTS gmail_candidates (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     message_id TEXT,
@@ -214,6 +363,13 @@ class GmailExpenseScanner:
                 );
                 """
             )
+            existing_seen_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(gmail_seen)").fetchall()
+            }
+            if "email_date" not in existing_seen_cols:
+                conn.execute("ALTER TABLE gmail_seen ADD COLUMN email_date TEXT")
+
             existing_cols = {
                 str(r["name"])
                 for r in conn.execute("PRAGMA table_info(gmail_candidates)").fetchall()
@@ -233,17 +389,135 @@ class GmailExpenseScanner:
             row = conn.execute("SELECT 1 FROM gmail_seen WHERE message_id = ?", (message_id,)).fetchone()
             return row is not None
 
-    def _mark_seen(self, message_id: str, status: str, subject: str, sender: str) -> None:
+    def _mark_seen(
+        self,
+        message_id: str,
+        status: str,
+        subject: str,
+        sender: str,
+        *,
+        email_date: str = "",
+    ) -> None:
         now_iso = datetime.now(TAIPEI_TZ).isoformat()
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO gmail_seen (message_id, status, subject, sender, scanned_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(message_id) DO UPDATE SET status = excluded.status, scanned_at = excluded.scanned_at
+                INSERT INTO gmail_seen (message_id, status, subject, sender, email_date, scanned_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(message_id) DO UPDATE SET
+                    status = excluded.status,
+                    email_date = COALESCE(NULLIF(excluded.email_date, ''), gmail_seen.email_date),
+                    scanned_at = excluded.scanned_at
                 """,
-                (message_id, status, subject[:200], sender[:150], now_iso),
+                (message_id, status, subject[:200], sender[:150], email_date, now_iso),
             )
+
+    def _record_scan_run(self, run_info: dict[str, Any]) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO gmail_scan_runs (
+                    started_at, finished_at, trigger_source, days, window_start, window_end,
+                    total_listed, checked, skipped_seen, skipped_noise, matched_existing,
+                    deduped, new_candidates_count, latest_email_at, latest_email_subject,
+                    oldest_email_at, rescan_seen, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_info.get("started_at") or "",
+                    run_info.get("finished_at") or "",
+                    run_info.get("trigger_source") or "cli",
+                    int(run_info.get("days") or 0),
+                    run_info.get("window_start") or "",
+                    run_info.get("window_end") or "",
+                    int(run_info.get("total_listed") or 0),
+                    int(run_info.get("checked") or 0),
+                    int(run_info.get("skipped_seen") or 0),
+                    int(run_info.get("skipped_noise") or 0),
+                    int(run_info.get("matched_existing") or 0),
+                    int(run_info.get("deduped") or 0),
+                    int(run_info.get("new_candidates_count") or 0),
+                    run_info.get("latest_email_at") or "",
+                    str(run_info.get("latest_email_subject") or "")[:200],
+                    run_info.get("oldest_email_at") or "",
+                    1 if run_info.get("rescan_seen") else 0,
+                    run_info.get("status") or "ok",
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_scan_status(self, *, recent_limit: int = 5) -> dict[str, Any]:
+        """Return latest Gmail consumption scan run, covered timestamps, and statement list metadata."""
+        with self._connect() as conn:
+            run_rows = conn.execute(
+                """
+                SELECT * FROM gmail_scan_runs
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, int(recent_limit)),),
+            ).fetchall()
+            recent_runs = [dict(r) for r in run_rows]
+
+            seen_stats = conn.execute(
+                "SELECT COUNT(*) AS cnt, MAX(scanned_at) AS max_scanned, MAX(email_date) AS max_email_date FROM gmail_seen"
+            ).fetchone()
+            latest_seen_row = conn.execute(
+                """
+                SELECT message_id, status, subject, sender, email_date, scanned_at
+                FROM gmail_seen
+                ORDER BY COALESCE(NULLIF(email_date, ''), scanned_at) DESC, scanned_at DESC
+                LIMIT 1
+                """
+            ).fetchone()
+
+            meta_rows = {}
+            try:
+                for mr in conn.execute("SELECT key, value FROM sync_meta").fetchall():
+                    meta_rows[str(mr["key"])] = str(mr["value"] or "")
+            except sqlite3.OperationalError:
+                pass
+
+        last_run = recent_runs[0] if recent_runs else None
+        if last_run is None and seen_stats and seen_stats["max_scanned"]:
+            last_run = {
+                "id": None,
+                "started_at": seen_stats["max_scanned"],
+                "finished_at": seen_stats["max_scanned"],
+                "trigger_source": "schedule",
+                "days": 3,
+                "window_start": "",
+                "window_end": seen_stats["max_scanned"],
+                "total_listed": 0,
+                "checked": 0,
+                "skipped_seen": 0,
+                "skipped_noise": 0,
+                "matched_existing": 0,
+                "deduped": 0,
+                "new_candidates_count": 0,
+                "latest_email_at": (latest_seen_row["email_date"] or "") if latest_seen_row else "",
+                "latest_email_subject": (latest_seen_row["subject"] or "") if latest_seen_row else "",
+                "oldest_email_at": "",
+                "rescan_seen": 0,
+                "status": "ok",
+                "inferred_from_seen": True,
+            }
+
+        statement_meta = {
+            "last_checked_at": meta_rows.get("last_statement_list_at") or "",
+            "last_days": int(meta_rows["last_statement_list_days"]) if meta_rows.get("last_statement_list_days", "").isdigit() else None,
+            "latest_email_at": meta_rows.get("last_statement_latest_email_at") or "",
+            "last_count": int(meta_rows["last_statement_list_count"]) if meta_rows.get("last_statement_list_count", "").isdigit() else None,
+        }
+
+        return {
+            "last_run": last_run,
+            "recent_runs": recent_runs,
+            "seen_total": int(seen_stats["cnt"] or 0) if seen_stats else 0,
+            "last_seen_scanned_at": (seen_stats["max_scanned"] or "") if seen_stats else "",
+            "last_ledger_sync_at": meta_rows.get("last_sync_at") or "",
+            "statement_list": statement_meta,
+        }
 
     def _is_already_in_ledger(
         self,
@@ -332,6 +606,42 @@ class GmailExpenseScanner:
                     return True
         return False
 
+    def _call_gemini_json(self, *, sys_prompt: str, user_text: str) -> dict[str, Any]:
+        models = [self.model]
+        if self.fallback_model and self.fallback_model != self.model:
+            models.append(self.fallback_model)
+
+        last_err: Exception | None = None
+        for m in models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
+            payload = {
+                "systemInstruction": {"parts": [{"text": sys_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+                "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
+            }
+            try:
+                resp = requests.post(url, params={"key": self.api_key}, json=payload, timeout=30)
+                if resp.status_code in (404, 429, 500, 503) and m != models[-1]:
+                    last_err = RuntimeError(f"Gemini {m} HTTP {resp.status_code}")
+                    continue
+                if resp.status_code != 200:
+                    raise RuntimeError(f"Gemini {m} HTTP {resp.status_code}: {resp.text[:200]}")
+                cands = resp.json().get("candidates") or []
+                parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+                raw = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+                if raw.startswith("```"):
+                    raw = raw.strip("`")
+                    if raw.lower().startswith("json"):
+                        raw = raw[4:].strip()
+                data = json.loads(raw)
+                return data if isinstance(data, dict) else {}
+            except Exception as exc:
+                last_err = exc
+                if m != models[-1]:
+                    continue
+                raise
+        raise last_err or RuntimeError("Gemini JSON request failed")
+
     def _extract_with_gemini(self, *, sender: str, subject: str, email_date: str, body: str) -> dict[str, Any]:
         cats = "、".join(_load_allowed_categories())
         pays = "、".join(m for m in _get_canonical_methods() if m != "N/A")
@@ -366,41 +676,24 @@ class GmailExpenseScanner:
 允許付款方式：{pays}
 允許分類：{cats}
 """
-        user_text = f"寄件人：{sender}\n日期：{email_date}\n主旨：{subject}\n內文：\n{body[:2400]}"
-        models = [self.model]
-        if self.fallback_model and self.fallback_model != self.model:
-            models.append(self.fallback_model)
+        user_text = f"寄件人：{sender}\n日期：{email_date}\n主旨：{subject}\n內文：\n{body[:3600]}"
+        data = self._call_gemini_json(sys_prompt=sys_prompt, user_text=user_text)
+        return data if isinstance(data, dict) and data else {"is_transaction": False, "entries": []}
 
-        last_err: Exception | None = None
-        for m in models:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
-            payload = {
-                "systemInstruction": {"parts": [{"text": sys_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": user_text}]}],
-                "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
+    def _lookup_seen_meta(self, message_id: str) -> dict[str, str]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT subject, sender, email_date, scanned_at FROM gmail_seen WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+            if not row:
+                return {}
+            return {
+                "subject": str(row["subject"] or ""),
+                "sender": str(row["sender"] or ""),
+                "email_date": str(row["email_date"] or ""),
+                "scanned_at": str(row["scanned_at"] or ""),
             }
-            try:
-                resp = requests.post(url, params={"key": self.api_key}, json=payload, timeout=30)
-                if resp.status_code in (404, 429, 500, 503) and m != models[-1]:
-                    last_err = RuntimeError(f"Gemini {m} HTTP {resp.status_code}")
-                    continue
-                if resp.status_code != 200:
-                    raise RuntimeError(f"Gemini {m} HTTP {resp.status_code}: {resp.text[:200]}")
-                cands = resp.json().get("candidates") or []
-                parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
-                raw = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
-                if raw.startswith("```"):
-                    raw = raw.strip("`")
-                    if raw.lower().startswith("json"):
-                        raw = raw[4:].strip()
-                data = json.loads(raw)
-                return data if isinstance(data, dict) else {"is_transaction": False, "entries": []}
-            except Exception as exc:
-                last_err = exc
-                if m != models[-1]:
-                    continue
-                raise
-        raise last_err or RuntimeError("Gemini extraction failed")
 
     def scan(
         self,
@@ -410,34 +703,120 @@ class GmailExpenseScanner:
         dry_run: bool = False,
         rescan_seen: bool = False,
         sync_ledger: bool = True,
+        trigger_source: str = "cli",
     ) -> dict[str, Any]:
         """Scan recent Gmail messages and return newly detected missing expenses."""
+        started_dt = datetime.now(TAIPEI_TZ)
+        started_iso = started_dt.isoformat()
+        days_int = max(1, int(days))
+        window_start_iso = (started_dt - timedelta(days=days_int)).isoformat()
+        previous_run = self.get_scan_status(recent_limit=1).get("last_run")
+
         if sync_ledger:
             try:
                 self.ledger.sync_from_notion(full=False)
             except Exception as exc:
                 logger.warning("Notion sync before Gmail scan failed: %s", exc)
 
-        q = DEFAULT_GMAIL_QUERY_TEMPLATE.format(days=max(1, int(days)))
+        q = DEFAULT_GMAIL_QUERY_TEMPLATE.format(days=days_int)
         listing = _gws_json(
             ["gmail", "users", "messages", "list", "--params", json.dumps({"userId": "me", "q": q, "maxResults": max_messages})]
         )
         msgs = listing.get("messages") or []
-        msg_ids = [str(m["id"]) for m in msgs if isinstance(m, dict) and m.get("id")]
+        all_msg_ids = [str(m["id"]) for m in msgs if isinstance(m, dict) and m.get("id")]
+        total_listed = len(all_msg_ids)
 
         if not rescan_seen:
-            msg_ids = [mid for mid in msg_ids if not self._is_seen(mid)]
+            msg_ids = [mid for mid in all_msg_ids if not self._is_seen(mid)]
+        else:
+            msg_ids = list(all_msg_ids)
+        skipped_seen = total_listed - len(msg_ids)
+
+        latest_email_at = ""
+        latest_email_subject = ""
+        oldest_email_at = ""
+
+        def _update_email_bounds(email_iso: str, subj: str) -> None:
+            nonlocal latest_email_at, latest_email_subject, oldest_email_at
+            if not email_iso:
+                return
+            if not latest_email_at or email_iso > latest_email_at:
+                latest_email_at = email_iso
+                latest_email_subject = subj
+            if not oldest_email_at or email_iso < oldest_email_at:
+                oldest_email_at = email_iso
 
         if not msg_ids:
+            # Best-effort: inspect the newest listed email so we know the exact coverage timestamp
+            if all_msg_ids:
+                newest_mid = all_msg_ids[0]
+                cached = self._lookup_seen_meta(newest_mid)
+                if cached.get("email_date"):
+                    _update_email_bounds(cached["email_date"], cached.get("subject", ""))
+                else:
+                    try:
+                        meta = _gws_json(
+                            ["gmail", "users", "messages", "get", "--params", json.dumps({"userId": "me", "id": newest_mid, "format": "metadata"})],
+                            timeout=15,
+                        )
+                        hdrs = {str(h.get("name", "")).lower(): str(h.get("value", "")) for h in ((meta.get("payload") or {}).get("headers") or [])}
+                        iso_t = _parse_gmail_message_time(meta, hdrs.get("date", ""))
+                        subj_t = hdrs.get("subject", "") or cached.get("subject", "")
+                        if iso_t:
+                            _update_email_bounds(iso_t, subj_t)
+                            if not dry_run and cached:
+                                with self._connect() as conn:
+                                    conn.execute(
+                                        "UPDATE gmail_seen SET email_date = ? WHERE message_id = ? AND (email_date IS NULL OR email_date = '')",
+                                        (iso_t, newest_mid),
+                                    )
+                    except Exception:
+                        if previous_run and previous_run.get("latest_email_at"):
+                            latest_email_at = str(previous_run.get("latest_email_at") or "")
+                            latest_email_subject = str(previous_run.get("latest_email_subject") or "")
+
+            finished_iso = datetime.now(TAIPEI_TZ).isoformat()
+            current_run = {
+                "started_at": started_iso,
+                "finished_at": finished_iso,
+                "trigger_source": trigger_source,
+                "days": days_int,
+                "window_start": window_start_iso,
+                "window_end": finished_iso,
+                "total_listed": total_listed,
+                "checked": 0,
+                "skipped_seen": skipped_seen,
+                "skipped_noise": 0,
+                "matched_existing": 0,
+                "deduped": 0,
+                "new_candidates_count": 0,
+                "latest_email_at": latest_email_at,
+                "latest_email_subject": latest_email_subject,
+                "oldest_email_at": oldest_email_at,
+                "rescan_seen": 1 if rescan_seen else 0,
+                "status": "ok",
+            }
+            if not dry_run:
+                current_run["id"] = self._record_scan_run(current_run)
+
             return {
                 "status": "ok",
-                "days": days,
+                "days": days_int,
+                "total_listed": total_listed,
+                "skipped_seen": skipped_seen,
                 "checked": 0,
                 "skipped_noise": 0,
                 "matched_existing": 0,
                 "deduped": 0,
                 "new_candidates": [],
                 "pending_candidates": self.list_pending_candidates(),
+                "previous_run": previous_run,
+                "current_run": current_run,
+                "latest_email_at": latest_email_at,
+                "latest_email_subject": latest_email_subject,
+                "window_start": window_start_iso,
+                "window_end": finished_iso,
+                "scan_status": self.get_scan_status(),
             }
 
         def _fetch_full(mid: str) -> dict[str, Any] | None:
@@ -467,14 +846,20 @@ class GmailExpenseScanner:
             sender = hdrs.get("from", "")
             subject = hdrs.get("subject", "")
             email_date = hdrs.get("date", "")
+            email_iso = _parse_gmail_message_time(msg, email_date)
+            _update_email_bounds(email_iso, subject)
             body = extract_email_plain_text(payload)
 
             skip_reason = should_skip_email(subject, body)
             if skip_reason:
                 skipped_noise += 1
                 if not dry_run:
-                    self._mark_seen(mid, skip_reason, subject, sender)
+                    self._mark_seen(mid, skip_reason, subject, sender, email_date=email_iso)
                 continue
+
+            pdf_text = extract_unencrypted_pdf_attachment_text(mid, payload, body_text=body)
+            if pdf_text:
+                body = f"{body}\n\n{pdf_text}"
 
             llm_calls += 1
             try:
@@ -487,7 +872,7 @@ class GmailExpenseScanner:
             if not extracted.get("is_transaction") or not isinstance(entries, list) or not entries:
                 skipped_noise += 1
                 if not dry_run:
-                    self._mark_seen(mid, "non_transaction", subject, sender)
+                    self._mark_seen(mid, "non_transaction", subject, sender, email_date=email_iso)
                 continue
 
             msg_had_new = False
@@ -597,12 +982,44 @@ class GmailExpenseScanner:
                 msg_had_new = True
 
             if not dry_run:
-                self._mark_seen(mid, "candidate" if msg_had_new else "matched", subject, sender)
+                self._mark_seen(mid, "candidate" if msg_had_new else "matched", subject, sender, email_date=email_iso)
+
+        # Also preserve previous latest_email_at if newer than current batch (e.g. if newest was already seen)
+        if all_msg_ids and all_msg_ids[0] not in msg_ids:
+            cached = self._lookup_seen_meta(all_msg_ids[0])
+            if cached.get("email_date"):
+                _update_email_bounds(cached["email_date"], cached.get("subject", ""))
+
+        finished_iso = datetime.now(TAIPEI_TZ).isoformat()
+        current_run = {
+            "started_at": started_iso,
+            "finished_at": finished_iso,
+            "trigger_source": trigger_source,
+            "days": days_int,
+            "window_start": window_start_iso,
+            "window_end": finished_iso,
+            "total_listed": total_listed,
+            "checked": len(msg_ids),
+            "skipped_seen": skipped_seen,
+            "skipped_noise": skipped_noise,
+            "matched_existing": matched_existing,
+            "deduped": deduped,
+            "new_candidates_count": len(new_candidates),
+            "latest_email_at": latest_email_at,
+            "latest_email_subject": latest_email_subject,
+            "oldest_email_at": oldest_email_at,
+            "rescan_seen": 1 if rescan_seen else 0,
+            "status": "ok",
+        }
+        if not dry_run:
+            current_run["id"] = self._record_scan_run(current_run)
 
         return {
             "status": "ok",
             "model": self.model,
-            "days": days,
+            "days": days_int,
+            "total_listed": total_listed,
+            "skipped_seen": skipped_seen,
             "checked": len(msg_ids),
             "llm_calls": llm_calls,
             "skipped_noise": skipped_noise,
@@ -610,6 +1027,13 @@ class GmailExpenseScanner:
             "deduped": deduped,
             "new_candidates": new_candidates,
             "pending_candidates": self.list_pending_candidates() if not dry_run else new_candidates,
+            "previous_run": previous_run,
+            "current_run": current_run,
+            "latest_email_at": latest_email_at,
+            "latest_email_subject": latest_email_subject,
+            "window_start": window_start_iso,
+            "window_end": finished_iso,
+            "scan_status": self.get_scan_status(),
         }
 
     def _insert_candidate(self, cand: dict[str, Any]) -> int:
@@ -828,6 +1252,12 @@ class GmailExpenseScanner:
         user_id: str,
         payment_method: str | None = None,
         book_mode: str | None = None,
+        item: str | None = None,
+        category: str | None = None,
+        necessity: str | None = None,
+        tx_type: str | None = None,
+        project: str | None = None,
+        detail: str | None = None,
     ) -> dict[str, Any]:
         cand = self.get_candidate(candidate_id)
         if not cand:
@@ -836,6 +1266,41 @@ class GmailExpenseScanner:
             return {"status": "already_resolved", "message": f"ℹ️ #{candidate_id} 已處理過（狀態：{cand['status']}）"}
 
         chosen_payment = (payment_method or "").strip() or str(cand.get("payment_method") or "N/A").strip() or "N/A"
+        chosen_item = (item or "").strip() or str(cand.get("item") or "").strip()
+        chosen_cat = (category or "").strip() or str(cand.get("category") or "家庭/雜項").strip()
+        chosen_project = (project or "").strip() or str(cand.get("project") or "日常").strip() or "日常"
+        chosen_detail = (
+            detail.strip()
+            if isinstance(detail, str) and detail.strip()
+            else (cand["detail"] or f"來自 Gmail：{cand['subject'][:60]}")
+        )
+
+        cat_overridden = bool((category or "").strip()) and chosen_cat != str(cand.get("category") or "").strip()
+        if (tx_type or "").strip():
+            chosen_tx_type = str(tx_type).strip()
+        elif cat_overridden or not str(cand.get("tx_type") or "").strip():
+            if chosen_cat == "系統/提款":
+                chosen_tx_type = "提款"
+            elif chosen_cat in ("系統/轉帳", "系統/換匯", "系統/繳卡費"):
+                chosen_tx_type = "轉帳"
+            elif chosen_cat.startswith("收入/"):
+                chosen_tx_type = "收入"
+            else:
+                chosen_tx_type = "支出"
+        else:
+            chosen_tx_type = str(cand.get("tx_type") or "支出").strip() or "支出"
+
+        if chosen_tx_type == "支出":
+            req_nec = (necessity or "").strip()
+            orig_nec = str(cand.get("necessity") or "").strip()
+            if req_nec and req_nec != "N/A":
+                chosen_necessity = req_nec
+            elif orig_nec and orig_nec != "N/A":
+                chosen_necessity = orig_nec
+            else:
+                chosen_necessity = "必要日常支出"
+        else:
+            chosen_necessity = "N/A"
 
         is_self_transfer = (
             str(cand.get("rule_mode") or "") == "self_transfer"
@@ -862,6 +1327,9 @@ class GmailExpenseScanner:
             if payment_method and payment_method.strip():
                 for row in split_rows:
                     row["付款方式"] = chosen_payment
+            if project and project.strip():
+                for row in split_rows:
+                    row["專案"] = chosen_project
             payload = {"entries": split_rows}
         elif is_self_transfer:
             src_acc = chosen_payment
@@ -878,7 +1346,7 @@ class GmailExpenseScanner:
                         "付款方式": src_acc,
                         "分類": "系統/轉帳",
                         "必要性": "N/A",
-                        "專案": cand["project"] or "日常",
+                        "專案": chosen_project,
                         "交易類型": "轉帳",
                         "明細說明": detail_base,
                     },
@@ -891,7 +1359,7 @@ class GmailExpenseScanner:
                         "付款方式": tgt_acc,
                         "分類": "系統/轉帳",
                         "必要性": "N/A",
-                        "專案": cand["project"] or "日常",
+                        "專案": chosen_project,
                         "交易類型": "收入",
                         "明細說明": detail_base,
                     },
@@ -903,15 +1371,15 @@ class GmailExpenseScanner:
                     {
                         "日期": cand["date"],
                         "時間": cand["time"],
-                        "品項": cand["item"],
+                        "品項": chosen_item,
                         "原幣別": cand["currency"],
                         "原幣金額": cand["original_amount"],
                         "付款方式": chosen_payment,
-                        "分類": cand["category"],
-                        "必要性": cand["necessity"],
-                        "專案": cand["project"] or "日常",
-                        "交易類型": cand["tx_type"] or "支出",
-                        "明細說明": cand["detail"] or f"來自 Gmail：{cand['subject'][:60]}",
+                        "分類": chosen_cat,
+                        "必要性": chosen_necessity,
+                        "專案": chosen_project,
+                        "交易類型": chosen_tx_type,
+                        "明細說明": chosen_detail,
                     }
                 ]
             }
@@ -931,10 +1399,31 @@ class GmailExpenseScanner:
 
         now_iso = datetime.now(TAIPEI_TZ).isoformat()
         with self._connect() as conn:
-            conn.execute(
-                "UPDATE gmail_candidates SET status = 'booked', payment_method = ?, resolved_at = ? WHERE id = ?",
-                (chosen_payment, now_iso, int(candidate_id)),
-            )
+            if not is_multi_split and not is_self_transfer:
+                conn.execute(
+                    """
+                    UPDATE gmail_candidates
+                    SET status = 'booked', item = ?, payment_method = ?, category = ?,
+                        necessity = ?, tx_type = ?, project = ?, detail = ?, resolved_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        chosen_item,
+                        chosen_payment,
+                        chosen_cat,
+                        chosen_necessity,
+                        chosen_tx_type,
+                        chosen_project,
+                        chosen_detail,
+                        now_iso,
+                        int(candidate_id),
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE gmail_candidates SET status = 'booked', payment_method = ?, resolved_at = ? WHERE id = ?",
+                    (chosen_payment, now_iso, int(candidate_id)),
+                )
             mid = str(cand.get("message_id") or "")
             if mid.startswith("inv:"):
                 inv_no = mid[4:]
@@ -995,6 +1484,160 @@ class GmailExpenseScanner:
                 except sqlite3.OperationalError:
                     pass
         return {"status": "ok", "message": f"🗑️ 已忽略：{cand['item']}（{cand['date']}）"}
+
+    def suggest_candidate_fields(
+        self,
+        candidate_id: int,
+        *,
+        item_text: str,
+        current_payment: str | None = None,
+        projects: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Use Gemini to infer category, necessity, project, tx_type, and optional payment from user-edited item text."""
+        cand = self.get_candidate(candidate_id)
+        if not cand:
+            return {"status": "error", "message": f"找不到候選紀錄 #{candidate_id}"}
+
+        cleaned_input = (item_text or "").strip() or str(cand.get("item") or "").strip()
+        if not cleaned_input:
+            return {"status": "error", "message": "請先輸入品項內容"}
+
+        allowed_cats = _load_allowed_categories()
+        allowed_pays = [m for m in _get_canonical_methods() if m != "N/A"]
+
+        # Build project list (put 日常 first, followed by recent dated & undated projects)
+        raw_projects: list[str] = list(projects or [])
+        if not raw_projects:
+            try:
+                opts = self.ledger.list_filter_options(scope="all")
+                raw_projects.extend(list(opts.get("projects") or []))
+            except Exception:
+                pass
+        raw_projects = list(dict.fromkeys(["日常", "社團", *raw_projects]))
+        recent_dated, undated = sort_projects_for_display(
+            raw_projects,
+            today=datetime.now(TAIPEI_TZ).date(),
+            max_dated=8,
+        )
+        ordered_projects = ["日常"] + [p for p in (recent_dated + undated) if p != "日常"]
+
+        # Fetch recent personal booking habits as few-shot context
+        recent_examples: list[str] = []
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT date, item, category, project, necessity, payment_method, twd_amount
+                    FROM transactions
+                    WHERE archived = 0 AND tx_type = '支出'
+                    ORDER BY date DESC
+                    LIMIT 18
+                    """
+                ).fetchall()
+            for r in rows:
+                recent_examples.append(
+                    f"- {r['date']} | {r['item']} | NT${round(float(r['twd_amount'] or 0))} | "
+                    f"{r['category']} | 專案:{r['project'] or '日常'} | {r['necessity']} | {r['payment_method']}"
+                )
+        except Exception:
+            pass
+
+        examples_block = "\n".join(recent_examples) if recent_examples else "（無近期歷史紀錄）"
+        sys_prompt = f"""你是個人記帳分類助手。使用者正在核對一筆來自 Gmail／發票的待補記項目，並輸入了「實際品項或說明」（例如把銀行轉帳改成實際購買的商品，或補充用途／對象／專案）。
+請根據使用者輸入的文字、原始交易脈絡，以及使用者近期真實記帳習慣，精準推測最適合的欄位，回傳單一 JSON（無 markdown 圍欄）：
+{{
+  "item": "精簡乾淨的品項名稱（若使用者文字中包含付款方式或專案詞，可整理成乾淨品項；否則保留原品項）",
+  "category": "必須嚴格從允許分類清單中選一個最精準的分類",
+  "necessity": "必要日常支出 / 想吃想買但合理 / 療癒性支出 / 衝動購物（提醒）；若為轉帳/提款/收入則填 N/A",
+  "project": "從已知專案清單中選最合適的一個（若無特定行程/送禮/社團關聯，填 日常）",
+  "tx_type": "支出 / 轉帳 / 收入 / 提款（若是購買商品/服務/餐飲/裝備即使透過銀行轉帳付款，tx_type 仍是 支出！）",
+  "payment_method": "只有在使用者輸入文字明確提及特定付款方式（如星巴克、隨行卡、狗卡、Line Pay 等）或原本是 N/A 且可高度確定時才填允許清單名稱，否則填 null",
+  "reason": "15字以內簡短分類依據"
+}}
+
+重要判斷原則：
+1. 若使用者已把原本的「合庫轉帳 700 郵局」改成具體商品／服務（如登山裝備、團購食物、學費、房租、送禮），這代表「用轉帳方式付款的消費」，`tx_type` 必須是 `支出`、不可選 `系統/轉帳`！
+2. 參考使用者近期記帳習慣來對應相同的分類與專案（例如登山裝備常歸 `行程/裝備` + `登山行程`；送禮歸 `禮物/外部贈送` + `紀念日/送禮`；社團相關歸 `社團`）。
+3. 不可自創不在清單內的分類或付款方式。
+
+允許分類：{"、".join(allowed_cats)}
+已知專案（近期優先）：{"、".join(ordered_projects[:25])}
+允許付款方式：{"、".join(allowed_pays)}
+
+使用者近期記帳習慣參考：
+{examples_block}
+"""
+
+        pay_now = (current_payment or "").strip() or str(cand.get("payment_method") or "N/A")
+        user_text = (
+            f"使用者輸入的品項／說明：{cleaned_input}\n"
+            f"交易日期：{cand.get('date') or ''}\n"
+            f"金額：{cand.get('currency') or 'TWD'} {cand.get('original_amount')}\n"
+            f"目前付款方式：{pay_now}\n"
+            f"原始掃描品項：{cand.get('item') or ''}\n"
+            f"原始明細／主旨：{cand.get('detail') or ''} ｜ {cand.get('subject') or ''}"
+        )
+
+        raw = self._call_gemini_json(sys_prompt=sys_prompt, user_text=user_text)
+
+        # Normalize & validate every field deterministically
+        suggested_item = str(raw.get("item") or "").strip() or cleaned_input
+
+        raw_cat = str(raw.get("category") or "").strip()
+        if raw_cat in allowed_cats:
+            suggested_cat = raw_cat
+        elif raw_cat:
+            resolved_cat = resolve_category_input(raw_cat, original_category=None)
+            suggested_cat = resolved_cat if resolved_cat in allowed_cats else (str(cand.get("category") or "家庭/雜項"))
+        else:
+            suggested_cat = str(cand.get("category") or "家庭/雜項")
+
+        if suggested_cat == "系統/提款":
+            suggested_tx_type = "提款"
+        elif suggested_cat in ("系統/轉帳", "系統/換匯", "系統/繳卡費"):
+            suggested_tx_type = "轉帳"
+        elif suggested_cat.startswith("收入/"):
+            suggested_tx_type = "收入"
+        else:
+            suggested_tx_type = "支出"
+
+        raw_nec = str(raw.get("necessity") or "").strip()
+        if suggested_tx_type == "支出":
+            suggested_nec = raw_nec if is_allowed_necessity(raw_nec) else "必要日常支出"
+        else:
+            suggested_nec = "N/A"
+
+        raw_proj = str(raw.get("project") or "").strip()
+        if raw_proj in ordered_projects:
+            suggested_proj = raw_proj
+        elif raw_proj:
+            best_proj = resolve_best_project(raw_proj, ordered_projects, today=datetime.now(TAIPEI_TZ).date())
+            suggested_proj = best_proj or "日常"
+        else:
+            suggested_proj = "日常"
+
+        raw_pay = str(raw.get("payment_method") or "").strip()
+        suggested_pay = None
+        if raw_pay and raw_pay.lower() not in ("null", "none", "n/a"):
+            norm_pay = normalize_payment_method(raw_pay)
+            if norm_pay in allowed_pays:
+                suggested_pay = norm_pay
+
+        reason = str(raw.get("reason") or "").strip()[:60]
+
+        return {
+            "status": "ok",
+            "model": self.model,
+            "suggestion": {
+                "item": suggested_item,
+                "category": suggested_cat,
+                "necessity": suggested_nec,
+                "project": suggested_proj,
+                "tx_type": suggested_tx_type,
+                "payment_method": suggested_pay,
+                "reason": reason,
+            },
+        }
 
 
 def format_candidate_message(cand: dict[str, Any]) -> str:

@@ -197,7 +197,13 @@ def create_dashboard_app(
         ledger = _ledger()
         opts = ledger.list_filter_options(scope="all")
         accounts = [m for m in _get_canonical_methods() if m != "N/A"]
-        known_projects = sorted(set(["日常", "社團"] + list(opts.get("projects") or [])))
+        raw_projects = list(dict.fromkeys(["日常", "社團"] + list(opts.get("projects") or [])))
+        recent_dated, undated = sort_projects_for_display(
+            raw_projects,
+            today=datetime.now(TAIPEI_TZ).date(),
+            max_dated=10,
+        )
+        known_projects = ["日常"] + [p for p in (recent_dated + undated) if p != "日常"]
         return jsonify(
             {
                 "status": "ok",
@@ -355,8 +361,28 @@ def create_dashboard_app(
                 password_path=password_path,
                 rules_path=rules_path,
             )
+            prev_checked_at = runner.ledger.get_meta("last_statement_list_at") or ""
+            prev_days_raw = runner.ledger.get_meta("last_statement_list_days") or ""
+            prev_latest_email = runner.ledger.get_meta("last_statement_latest_email_at") or ""
             stmts = runner.list_recent_statements(days=days, source_id=source_id)
-            return jsonify({"status": "ok", "statements": stmts, "runs": runner.list_runs(limit=30)})
+            curr_checked_at = runner.ledger.get_meta("last_statement_list_at") or ""
+            curr_latest_email = runner.ledger.get_meta("last_statement_latest_email_at") or ""
+            return jsonify(
+                {
+                    "status": "ok",
+                    "statements": stmts,
+                    "runs": runner.list_runs(limit=30),
+                    "scan_meta": {
+                        "previous_checked_at": prev_checked_at,
+                        "previous_days": int(prev_days_raw) if prev_days_raw.isdigit() else None,
+                        "previous_latest_email_at": prev_latest_email,
+                        "checked_at": curr_checked_at,
+                        "days": days,
+                        "latest_email_at": curr_latest_email,
+                        "count": len(stmts),
+                    },
+                }
+            )
         except Exception as exc:
             return jsonify({"status": "error", "error": str(exc)}), 500
 
@@ -568,11 +594,55 @@ def create_dashboard_app(
         except Exception as exc:
             return jsonify({"status": "error", "message": str(exc)}), 500
 
+    @app.get("/api/gmail/status")
+    def api_gmail_status():
+        scanner = GmailExpenseScanner(db_path=db_path)
+        limit = max(1, min(20, int(request.args.get("limit") or 5)))
+        return jsonify({"status": "ok", **scanner.get_scan_status(recent_limit=limit)})
+
+    @app.post("/api/gmail/scan")
+    def api_gmail_scan():
+        body = request.get_json(silent=True) or {}
+        days = max(1, min(30, int(body.get("days") or 7)))
+        max_messages = max(1, min(80, int(body.get("max_messages") or 40)))
+        rescan_seen = bool(body.get("rescan_seen", False))
+        try:
+            scanner = GmailExpenseScanner(db_path=db_path)
+            res = scanner.scan(
+                days=days,
+                max_messages=max_messages,
+                rescan_seen=rescan_seen,
+                trigger_source="web",
+            )
+            return jsonify(res)
+        except Exception as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 500
+
     @app.get("/api/candidates")
     def api_candidates_list():
         scanner = GmailExpenseScanner(db_path=db_path)
         limit = max(1, min(100, int(request.args.get("limit") or 40)))
         return jsonify({"status": "ok", "candidates": scanner.list_pending_candidates(limit=limit)})
+
+    @app.post("/api/candidates/<int:candidate_id>/suggest")
+    def api_candidates_suggest(candidate_id: int):
+        body = request.get_json(silent=True) or {}
+        item_text = str(body.get("item") or "").strip()
+        current_payment = str(body.get("payment_method") or "").strip() or None
+        try:
+            scanner = GmailExpenseScanner(db_path=db_path)
+            opts = scanner.ledger.list_filter_options(scope="all")
+            projects = list(dict.fromkeys(["日常", "社團"] + list(opts.get("projects") or [])))
+            res = scanner.suggest_candidate_fields(
+                candidate_id,
+                item_text=item_text,
+                current_payment=current_payment,
+                projects=projects,
+            )
+            code = 200 if res.get("status") == "ok" else 400
+            return jsonify(res), code
+        except Exception as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 500
 
     @app.post("/api/candidates/<int:candidate_id>/book")
     def api_candidates_book(candidate_id: int):
@@ -580,11 +650,23 @@ def create_dashboard_app(
         body = request.get_json(silent=True) or {}
         payment_method = str(body.get("payment_method") or "").strip() or None
         book_mode = str(body.get("book_mode") or "").strip() or None
+        item = str(body.get("item") or "").strip() or None
+        category = str(body.get("category") or "").strip() or None
+        necessity = str(body.get("necessity") or "").strip() or None
+        tx_type = str(body.get("tx_type") or "").strip() or None
+        project = str(body.get("project") or "").strip() or None
+        detail = str(body.get("detail") or "").strip() or None
         res = scanner.book_candidate(
             candidate_id,
             user_id=os.getenv("TELEGRAM_CHAT_ID", DEFAULT_TELEGRAM_CHAT_ID),
             payment_method=payment_method,
             book_mode=book_mode,
+            item=item,
+            category=category,
+            necessity=necessity,
+            tx_type=tx_type,
+            project=project,
+            detail=detail,
         )
         code = 200 if res.get("status") in ("ok", "already_resolved") else 400
         return jsonify(res), code
@@ -604,7 +686,13 @@ def create_dashboard_app(
     def api_invoices_list():
         importer = InvoiceImporter(db_path=db_path)
         limit = max(1, min(200, int(request.args.get("limit") or 60)))
-        return jsonify({"status": "ok", "invoices": importer.list_invoices(limit=limit)})
+        return jsonify(
+            {
+                "status": "ok",
+                "invoices": importer.list_invoices(limit=limit),
+                "import_status": importer.get_import_status(),
+            }
+        )
 
     @app.post("/api/invoices/import")
     def api_invoices_import():

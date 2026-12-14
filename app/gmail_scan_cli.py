@@ -70,14 +70,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--notify-telegram", action="store_true", help="Push newly found candidates to @example_bot")
     ap.add_argument("--skip-recurring-check", action="store_true", help="Skip monthly recurring transfer check")
     ap.add_argument("--chat-id", default=os.getenv("TELEGRAM_CHAT_ID", DEFAULT_CHAT_ID))
+    ap.add_argument("--source", default="", help="Trigger source label (e.g. schedule, cli)")
     args = ap.parse_args(argv)
 
+    trigger_source = (args.source or "").strip() or ("schedule" if args.notify_telegram else "cli")
     scanner = GmailExpenseScanner()
     res = scanner.scan(
         days=args.days,
         max_messages=args.max_messages,
         dry_run=args.dry_run,
         rescan_seen=args.rescan_seen,
+        trigger_source=trigger_source,
     )
 
     missing_recurring: list[dict] = []
