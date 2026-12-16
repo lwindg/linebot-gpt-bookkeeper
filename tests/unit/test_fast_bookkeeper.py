@@ -315,3 +315,160 @@ def test_fast_bookkeeper_arithmetic_expression_overrides_llm_math_and_records_de
     assert "300" in res3.reply_text
     assert "75×4" in res3.reply_text
 
+
+def test_fast_bookkeeper_cancel_and_noise_guards(monkeypatch) -> None:
+    class DummyLock:
+        def __init__(self, user_id):
+            pass
+
+        def get_payment_lock(self):
+            return None
+
+        def get_project_lock(self):
+            return None
+
+        def get_currency_lock(self):
+            return None
+
+        def get_reconcile_lock(self):
+            return None
+
+    monkeypatch.setattr("app.services.fast_bookkeeper.LockService", DummyLock)
+    monkeypatch.setattr("app.assistant_cli.LockService", DummyLock)
+    monkeypatch.setattr("app.services.fast_bookkeeper.get_project_options", lambda kv: (["日常"], None))
+
+    bk = FastBookkeeper(api_key="test-key", model="gemini-3.8-flash")
+
+    # 1) Explicit cancel/mis-tap text short-circuits without calling Gemini
+    gemini_called = False
+
+    def fail_if_called(**kwargs):
+        nonlocal gemini_called
+        gemini_called = True
+        raise AssertionError("Gemini should not be called for local cancel utterance")
+
+    monkeypatch.setattr(bk, "_call_gemini", fail_if_called)
+    for phrase in ("取消", "誤觸！", "沒事了", "算了", "不要記", "按錯了", "cancel"):
+        res = bk.handle_text(phrase, user_id="1000000001")
+        assert res.status == "cancelled"
+        assert res.intent == "cancel"
+        assert res.data["reason"] == "user_cancelled"
+        assert not gemini_called
+
+    # 2) Explicit undo phrase MUST NOT be caught as cancel
+    undo_calls: list[str] = []
+    monkeypatch.setattr(
+        bk,
+        "_call_gemini",
+        lambda **kwargs: ({"intent": "undo", "transcript": "撤銷上一筆"}, "gemini-3.8-flash"),
+    )
+    monkeypatch.setattr(
+        bk,
+        "_exec_undo",
+        lambda **kwargs: (
+            undo_calls.append(kwargs["transcript"]),
+            FastBookkeeperResult(status="ok", intent="undo", reply_text="↩️ 已撤銷"),
+        )[1],
+    )
+    res_undo = bk.handle_text("撤銷上一筆", user_id="1000000001")
+    assert res_undo.status == "ok"
+    assert res_undo.intent == "undo"
+    assert undo_calls == ["撤銷上一筆"]
+
+    # 3) Voice transcript saying "取消" misclassified by LLM as undo -> forced to cancel, never runs undo
+    undo_calls.clear()
+    monkeypatch.setattr(
+        bk,
+        "_call_gemini",
+        lambda **kwargs: ({"intent": "undo", "transcript": "取消"}, "gemini-3.8-flash"),
+    )
+    res_mis_undo = bk.handle_audio(b"fake-m4a-bytes", mime_type="audio/mp4", user_id="1000000001")
+    assert res_mis_undo.status == "cancelled"
+    assert res_mis_undo.intent == "cancel"
+    assert res_mis_undo.data["reason"] == "user_cancelled"
+    assert undo_calls == []
+
+    # 4) LLM returns intent="cancel" for background noise / silence
+    monkeypatch.setattr(
+        bk,
+        "_call_gemini",
+        lambda **kwargs: (
+            {"intent": "cancel", "transcript": "", "reason": "noise_or_empty"},
+            "gemini-3.8-flash",
+        ),
+    )
+    res_noise = bk.handle_audio(b"fake-m4a-bytes", mime_type="audio/mp4", user_id="1000000001")
+    assert res_noise.status == "cancelled"
+    assert res_noise.intent == "cancel"
+    assert res_noise.data["reason"] == "noise_or_empty"
+    assert "已略過" in res_noise.reply_text
+
+    # 5) Hallucinated bookkeeping on silent/noise audio without caption -> blocked deterministically
+    webhook_called = False
+    monkeypatch.setattr(
+        "app.services.fast_bookkeeper.send_to_webhook",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Webhook must not be called")),
+    )
+    for silent_t in ("", "   ", "[無聲]", "（背景雜音）", "(silence)", "..."):
+        monkeypatch.setattr(
+            bk,
+            "_call_gemini",
+            lambda _t=silent_t, **kwargs: (
+                {
+                    "intent": "bookkeeping",
+                    "transcript": _t,
+                    "entries": [
+                        {
+                            "品項": "幻覺咖啡",
+                            "原幣金額": 100,
+                            "付款方式": "現金",
+                            "分類": "家庭/飲品",
+                            "必要性": "想吃想買但合理",
+                        }
+                    ],
+                },
+                "gemini-3.8-flash",
+            ),
+        )
+        res_halluc = bk.handle_audio(b"fake-m4a-bytes", mime_type="audio/mp4", user_id="1000000001")
+        assert res_halluc.status == "cancelled"
+        assert res_halluc.intent == "cancel"
+        assert res_halluc.data["reason"] == "noise_or_empty"
+        assert not webhook_called
+
+
+def test_quick_api_voice_cancelled_does_not_echo_telegram(monkeypatch) -> None:
+    monkeypatch.setenv("BOOKKEEPER_QUICK_TOKEN", "secret-test-token")
+    echo_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        "app.quick_api_app._best_effort_echo_telegram",
+        lambda chat_id, text: (echo_calls.append((chat_id, text)), True)[1],
+    )
+
+    class FakeCancelBK:
+        def handle_audio(self, audio_bytes, *, mime_type, user_id, caption="", dry_run=False):
+            return FastBookkeeperResult(
+                status="cancelled",
+                intent="cancel",
+                reply_text="⏹️ 未偵測到有效記帳語音，已略過。",
+                model="gemini-3.8-flash",
+                data={"reason": "noise_or_empty"},
+            )
+
+    monkeypatch.setattr("app.quick_api_app.FastBookkeeper", FakeCancelBK)
+    from app.quick_api_app import create_quick_api_app
+
+    client = create_quick_api_app().test_client()
+    resp = client.post(
+        "/api/quick/voice?notify_telegram=1",
+        headers={"Authorization": "Bearer secret-test-token"},
+        data=b"fake-audio-data",
+        content_type="audio/mp4",
+    )
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["status"] == "cancelled"
+    assert body["intent"] == "cancel"
+    assert echo_calls == []
+
+

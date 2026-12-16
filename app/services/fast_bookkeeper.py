@@ -12,6 +12,7 @@ import base64
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -53,6 +54,120 @@ DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 FALLBACK_GEMINI_MODEL = "gemini-2.5-flash"
 
 _WEEKDAY_ZH = ["一", "二", "三", "四", "五", "六", "日"]
+
+_UNDO_REFERENCE_KEYWORDS = (
+    "上一筆",
+    "上筆",
+    "剛才",
+    "剛剛",
+    "前筆",
+    "前一筆",
+    "undo",
+    "回滾",
+    "撤銷",
+)
+
+_CANCEL_EXACT_PHRASES = frozenset(
+    {
+        "取消",
+        "取消記帳",
+        "取消這次",
+        "取消本次",
+        "先取消",
+        "不記",
+        "不記了",
+        "不要記",
+        "不要記了",
+        "不用記",
+        "不用記了",
+        "別記",
+        "別記了",
+        "誤觸",
+        "按錯",
+        "按錯了",
+        "點錯",
+        "點錯了",
+        "不小心按到",
+        "不小心點到",
+        "沒事",
+        "沒事了",
+        "算了",
+        "不用",
+        "不用了",
+        "不要",
+        "不要了",
+        "講錯",
+        "講錯重來",
+        "重來",
+        "cancel",
+        "nevermind",
+        "nothing",
+    }
+)
+
+_NOISE_TRANSCRIPT_MARKERS = frozenset(
+    {
+        "無聲",
+        "靜音",
+        "雜音",
+        "環境音",
+        "環境雜音",
+        "背景音",
+        "背景雜音",
+        "音樂",
+        "背景音樂",
+        "空白",
+        "無人聲",
+        "無語音",
+        "聽不清",
+        "無法辨識",
+        "silence",
+        "silent",
+        "blank_audio",
+        "blankaudio",
+        "nospeech",
+        "noaudio",
+        "noise",
+        "backgroundnoise",
+        "inaudible",
+        "unintelligible",
+        "music",
+    }
+)
+
+_MUTATING_INTENTS = frozenset(
+    {
+        "bookkeeping",
+        "cashflow",
+        "undo",
+        "update_last",
+        "lock_set",
+        "lock_clear",
+        "advance_settle",
+    }
+)
+
+_STRIP_PUNCT_RE = re.compile(r"[\s。，、！？!?.,;；:：…~～\-_（）()\[\]【】「」『』\"'／/]+")
+
+
+def _normalize_utterance(text: str) -> str:
+    return _STRIP_PUNCT_RE.sub("", (text or "").strip()).lower()
+
+
+def _is_cancel_utterance(text: str) -> bool:
+    norm = _normalize_utterance(text)
+    if not norm:
+        return False
+    if any(kw in norm for kw in _UNDO_REFERENCE_KEYWORDS):
+        return False
+    return norm in _CANCEL_EXACT_PHRASES
+
+
+def _is_empty_or_noise_transcript(transcript: str) -> bool:
+    norm = _normalize_utterance(transcript)
+    if not norm:
+        return True
+    return norm in _NOISE_TRANSCRIPT_MARKERS
 
 
 def load_gemini_api_key() -> str:
@@ -199,7 +314,7 @@ def _compact_system_prompt(
 5. 查看目前鎖定狀態（如「現在鎖什麼」「鎖定狀態」）：
 {{"intent": "lock_status", "transcript": "..."}}
 
-6. 撤銷／回滾上一筆（如「撤銷上一筆」「剛記錯刪掉」「undo」）：
+6. 撤銷／回滾「已經入帳的上一筆」（必須明確提到「上一筆／剛才那筆／剛剛記錯／undo／回滾」，不可與「取消本次誤觸錄音」混淆）：
 {{"intent": "undo", "transcript": "..."}}
 
 7. 修改上一筆（如「上一筆改成 350」「上一筆改狗卡」「分類改點心」）：
@@ -214,14 +329,20 @@ def _compact_system_prompt(
 10. 結清某專案代墊（把該專案下代墊改為已收款，如「奇萊南華代墊結清」「奇萊南華代墊已收齊」）：
 {{"intent": "advance_settle", "transcript": "...", "project": "對應專案名稱（對照近期已知專案）"}}
 
-11. 資訊不足無法入帳（如完全沒講金額或完全聽不清）：
+11. 取消本次輸入／誤觸／空白或雜音（最高優先級防呆）：
+- 當使用者表示誤觸或取消本次輸入（如「取消」「誤觸」「沒事」「算了」「不要記」「不用記」「取消記帳」「按錯了」「講錯重來」），且未明確要求撤銷「上一筆」時；
+- 或語音為空白／無聲／僅有環境雜音、口袋摩擦聲、呼吸聲、聽不清的片段，或僅為旁人聊天／與記帳無關的背景對話時：
+- 一律輸出 cancel，嚴禁腦補編造記帳項目，也絕不可誤判為 undo：
+{{"intent": "cancel", "transcript": "(若有聽清人聲則填逐字稿，純雜音或無聲請填空字串)", "reason": "user_cancelled 或 noise_or_empty"}}
+
+12. 資訊不足無法入帳（僅用於確有記帳或操作意圖但缺關鍵欄位，如說了買午餐卻漏講金額）：
 {{"intent": "clarify", "transcript": "...", "message": "簡短追問缺漏的資訊"}}
 """
 
 
 @dataclass
 class FastBookkeeperResult:
-    status: str  # ok / created / clarify / error
+    status: str  # ok / created / clarify / cancelled / error
     intent: str
     reply_text: str
     transcript: str = ""
@@ -328,6 +449,8 @@ class FastBookkeeper:
         clean = (text or "").strip()
         if not clean:
             return FastBookkeeperResult(status="clarify", intent="clarify", reply_text="請輸入記帳內容或指令。")
+        if _is_cancel_utterance(clean):
+            return self._make_cancel_result(transcript=clean, used_model="local-guard", reason="user_cancelled")
         sys_prompt = self._build_context_prompt(user_id)
         parsed, used_model = self._call_gemini(
             system_prompt=sys_prompt,
@@ -353,12 +476,21 @@ class FastBookkeeper:
             {
                 "text": (
                     "請先完整聽寫這段語音成繁體中文放到 transcript，再依照系統規則校正專詞並輸出對應 JSON。"
+                    "若音檔為無聲、純環境雜音、非記帳背景對話，或使用者說取消／誤觸／沒事／算了／不要記，"
+                    "請直接輸出 intent='cancel'，切勿腦補記帳，也勿誤判為 undo。"
                     + (f" 補充文字：{caption}" if caption else "")
                 )
             },
         ]
         parsed, used_model = self._call_gemini(system_prompt=sys_prompt, user_parts=parts)
-        return self._dispatch(parsed, user_id=user_id, used_model=used_model, dry_run=dry_run)
+        return self._dispatch(
+            parsed,
+            user_id=user_id,
+            used_model=used_model,
+            dry_run=dry_run,
+            is_audio=True,
+            has_caption=bool((caption or "").strip()),
+        )
 
     def handle_image(
         self,
@@ -388,6 +520,29 @@ class FastBookkeeper:
     # ------------------------------------------------------------------
     # Intent dispatcher (all writes strictly validated & deterministic)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _make_cancel_result(
+        *,
+        transcript: str,
+        used_model: str,
+        reason: str = "user_cancelled",
+    ) -> FastBookkeeperResult:
+        clean_t = "" if _is_empty_or_noise_transcript(transcript) else transcript.strip()
+        if reason == "noise_or_empty" or not clean_t:
+            reply = "⏹️ 未偵測到有效記帳語音，已略過。"
+            final_reason = "noise_or_empty" if reason == "noise_or_empty" else "user_cancelled"
+        else:
+            reply = f"🎙️ 「{clean_t}」\n⏹️ 已取消本次記帳（未寫入）。"
+            final_reason = reason
+        return FastBookkeeperResult(
+            status="cancelled",
+            intent="cancel",
+            reply_text=reply,
+            transcript=clean_t,
+            model=used_model,
+            data={"reason": final_reason},
+        )
+
     def _dispatch(
         self,
         parsed: dict[str, Any],
@@ -395,9 +550,24 @@ class FastBookkeeper:
         user_id: str,
         used_model: str,
         dry_run: bool,
+        is_audio: bool = False,
+        has_caption: bool = False,
     ) -> FastBookkeeperResult:
         intent = str(parsed.get("intent") or "").strip().lower()
         transcript = str(parsed.get("transcript") or "").strip()
+
+        if intent in ("cancel", "ignore", "noop"):
+            raw_reason = str(parsed.get("reason") or "").strip().lower()
+            reason = "noise_or_empty" if raw_reason == "noise_or_empty" or _is_empty_or_noise_transcript(transcript) else "user_cancelled"
+            return self._make_cancel_result(transcript=transcript, used_model=used_model, reason=reason)
+
+        # Deterministic guard 1: explicit cancel/mis-tap utterance must never trigger undo/bookkeeping
+        if transcript and _is_cancel_utterance(transcript):
+            return self._make_cancel_result(transcript=transcript, used_model=used_model, reason="user_cancelled")
+
+        # Deterministic guard 2: empty/noise audio without caption must never hallucinate mutating actions
+        if is_audio and not has_caption and intent in _MUTATING_INTENTS and _is_empty_or_noise_transcript(transcript):
+            return self._make_cancel_result(transcript="", used_model=used_model, reason="noise_or_empty")
 
         if intent == "clarify":
             msg = str(parsed.get("message") or "資訊不太完整，請補充品項或金額。").strip()
