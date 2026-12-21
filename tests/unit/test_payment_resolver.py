@@ -42,3 +42,23 @@ def test_stored_value_cards_canonical_and_safe_detection() -> None:
     assert detect_payment_method("今天買了星巴克咖啡花了150元 Line Pay") == "Line Pay"
     assert detect_payment_method("星巴克隨行卡 140") == "星巴克"
     assert detect_payment_method("搭捷運 悠遊卡 30") == "悠遊卡"
+
+
+def test_shopee_account_canonical_and_safe_detection() -> None:
+    from app.shared.payment_resolver import _get_canonical_methods
+
+    methods = _get_canonical_methods()
+    assert "蝦皮" in methods
+
+    assert normalize_payment_method("蝦皮") == "蝦皮"
+    assert normalize_payment_method("蝦皮錢包") == "蝦皮"
+    assert normalize_payment_method("蝦皮帳戶") == "蝦皮"
+    assert normalize_payment_method("蝦皮餘額") == "蝦皮"
+    assert normalize_payment_method("Shopee") == "蝦皮"
+    assert normalize_payment_method("Shopee Pay") == "蝦皮"
+
+    # Buying on Shopee with another card must still detect that card (not 蝦皮)
+    assert detect_payment_method("蝦皮買衛生紙 300 狗卡") == "台新狗卡"
+    assert detect_payment_method("蝦皮買衣服 500") is None
+    assert detect_payment_method("買衛生紙 300 蝦皮錢包") == "蝦皮"
+    assert detect_payment_method("買衛生紙 300 ShopeePay") == "蝦皮"

@@ -125,6 +125,18 @@ aliases:
   摩斯卡: MOS 卡
 
   # ==========================================================================
+  # 蝦皮（蝦皮錢包 / 蝦皮帳戶）
+  # ==========================================================================
+  蝦皮: 蝦皮
+  蝦皮錢包: 蝦皮
+  蝦皮帳戶: 蝦皮
+  蝦皮餘額: 蝦皮
+  蝦皮購物金: 蝦皮
+  shopee: 蝦皮
+  "shopee pay": 蝦皮
+  shopeepay: 蝦皮
+
+  # ==========================================================================
   # MAX
   # ==========================================================================
   max: MAX
@@ -175,6 +187,18 @@ detection_priority:
     canonical: MOS 卡
   - alias: 摩斯卡
     canonical: MOS 卡
+  - alias: 蝦皮錢包
+    canonical: 蝦皮
+  - alias: 蝦皮帳戶
+    canonical: 蝦皮
+  - alias: 蝦皮餘額
+    canonical: 蝦皮
+  - alias: 蝦皮購物金
+    canonical: 蝦皮
+  - alias: shopee pay
+    canonical: 蝦皮
+  - alias: shopeepay
+    canonical: 蝦皮
   - alias: 灰狗卡
     canonical: FlyGo 信用卡
   - alias: 灰狗
@@ -292,6 +316,7 @@ canonical_methods:
   - 悠遊卡
   - 星巴克
   - MOS 卡
+  - 蝦皮
   - MAX
   - 比特幣
   - N/A

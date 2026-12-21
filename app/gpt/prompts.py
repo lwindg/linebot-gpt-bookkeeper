@@ -55,6 +55,7 @@ PAYMENT_METHODS = """## 付款方式對照表
 | 華南紅、華南紅卡 | `華南紅` |
 | 日幣現金、日圓現金、円現金 | `日圓現金` |
 | Suica、西瓜卡 | `Suica` |
+| 蝦皮、蝦皮錢包、蝦皮帳戶、蝦皮餘額、Shopee | `蝦皮` |
 | 台新日圓、Richart-日圓 | `台新 Richart-日圓` |
 | MAX、MaiCoin、Maicoin | `MAX` |
 | 比特幣、Bitcoin、BTC、XBT | `比特幣` |

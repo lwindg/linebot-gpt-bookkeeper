@@ -672,6 +672,7 @@ class GmailExpenseScanner:
 - AI 訂閱／API（OpenAI、ChatGPT、Anthropic、Claude、OpenRouter、Google Cloud）→ `系統/虛擬服務`
 - 台新狗卡 / gogo → 台新狗卡
 - 富邦 Costco → 富邦 Costco
+- 蝦皮電子發票／賣場通知若未明確註明以「蝦皮錢包／蝦皮餘額」付款，付款方式填 N/A（勿僅因寄件人為蝦皮就預設填 蝦皮）
 
 允許付款方式：{pays}
 允許分類：{cats}
