@@ -344,27 +344,11 @@ def normalize_billing_summary(raw: Any) -> dict[str, Any]:
     return out
 
 
-_EXTRA_PAYMENT_ACK_KEYWORDS = (
-    "自動扣繳",
-    "網路銀行繳款",
-    "他行繳款",
-    "atm繳款",
-    "超商繳款",
-    "信用卡繳款",
-    "自行扣款",
-    "代扣款",
-)
-
-
 def _is_statement_payment_settlement_line(desc: str, twd_amount: float | None) -> bool:
-    if _is_payment_ack_line(desc):
+    if _is_payment_ack_line(desc, amount_twd=twd_amount):
         return True
     if _should_ignore_negative_transfer(amount_twd=twd_amount, desc=desc):
         return True
-    if twd_amount is not None and float(twd_amount) < 0:
-        norm = (desc or "").replace(" ", "").lower()
-        if any(k in norm for k in _EXTRA_PAYMENT_ACK_KEYWORDS):
-            return True
     return False
 
 
@@ -575,16 +559,218 @@ class StatementPdfRunner:
         if not source_id:
             try:
                 now_iso = datetime.now(TAIPEI_TZ).isoformat()
+                days_key = str(max(1, int(days)))
                 latest_stmt_time = max((str(r.get("email_time") or "") for r in results), default="")
                 self.ledger.set_meta("last_statement_list_at", now_iso)
-                self.ledger.set_meta("last_statement_list_days", str(max(1, int(days))))
+                self.ledger.set_meta("last_statement_list_days", days_key)
                 self.ledger.set_meta("last_statement_list_count", str(len(results)))
                 if latest_stmt_time:
                     self.ledger.set_meta("last_statement_latest_email_at", latest_stmt_time)
+                self._save_recent_statements_cache(days=int(days_key), fetched_at=now_iso, items=results)
             except Exception as exc:
                 logger.warning("Failed persisting statement list scan meta: %s", exc)
 
         return results
+
+    def _save_recent_statements_cache(self, *, days: int, fetched_at: str, items: list[dict[str, Any]]) -> None:
+        raw_prev = self.ledger.get_meta("recent_statements_cache_json") or ""
+        try:
+            cache_map = json.loads(raw_prev) if raw_prev else {}
+            if not isinstance(cache_map, dict):
+                cache_map = {}
+        except Exception:
+            cache_map = {}
+        # Strip transient `run` snapshot before persisting; fresh runs are overlaid on read.
+        compact_items = [{k: v for k, v in it.items() if k != "run"} for it in items]
+        cache_map[str(max(1, int(days)))] = {
+            "fetched_at": fetched_at,
+            "days": max(1, int(days)),
+            "items": compact_items,
+        }
+        # Keep only the most recent 4 day-buckets
+        if len(cache_map) > 4:
+            sorted_keys = sorted(
+                cache_map.keys(),
+                key=lambda k: str((cache_map.get(k) or {}).get("fetched_at") or ""),
+                reverse=True,
+            )
+            cache_map = {k: cache_map[k] for k in sorted_keys[:4]}
+        self.ledger.set_meta("recent_statements_cache_json", json.dumps(cache_map, ensure_ascii=False))
+
+    def get_cached_recent_statements(
+        self,
+        *,
+        days: int = 50,
+        max_age_seconds: int = 1800,
+    ) -> dict[str, Any] | None:
+        """Return recently scanned Gmail statements from local SQLite cache with fresh run statuses."""
+        raw = self.ledger.get_meta("recent_statements_cache_json") or ""
+        if not raw:
+            return None
+        try:
+            cache_map = json.loads(raw)
+        except Exception:
+            return None
+        if not isinstance(cache_map, dict):
+            return None
+        entry = cache_map.get(str(max(1, int(days))))
+        if not isinstance(entry, dict):
+            return None
+        fetched_at_s = str(entry.get("fetched_at") or "").strip()
+        if not fetched_at_s:
+            return None
+        try:
+            fetched_dt = datetime.fromisoformat(fetched_at_s)
+            if fetched_dt.tzinfo is None:
+                fetched_dt = fetched_dt.replace(tzinfo=TAIPEI_TZ)
+            age_sec = (datetime.now(TAIPEI_TZ) - fetched_dt).total_seconds()
+        except Exception:
+            return None
+        if max_age_seconds > 0 and age_sec > max_age_seconds:
+            return None
+        runs_map = self._get_runs_by_message_id()
+        out_items: list[dict[str, Any]] = []
+        for raw_it in entry.get("items") or []:
+            if not isinstance(raw_it, dict):
+                continue
+            it = dict(raw_it)
+            mid = str(it.get("message_id") or "")
+            it["run"] = runs_map.get(mid)
+            out_items.append(it)
+        return {
+            "fetched_at": fetched_at_s,
+            "days": int(entry.get("days") or days),
+            "statements": out_items,
+        }
+
+    def mark_statement_completed(
+        self,
+        *,
+        source_id: str = "",
+        message_id: str = "",
+        bank: str = "",
+        period: str = "",
+        filename: str = "",
+        statement_id: str = "",
+        kind: str = "credit_card",
+        note: str = "manual_completed",
+    ) -> dict[str, Any]:
+        """Mark a statement (whether imported or not yet run via /cc) as manually completed."""
+        now_iso = datetime.now(TAIPEI_TZ).isoformat()
+        eff_mid = str(message_id or "").strip()
+        eff_sid = str(statement_id or "").strip()
+        existing: dict[str, Any] | None = None
+        if eff_mid:
+            existing = self._get_runs_by_message_id().get(eff_mid)
+        if not existing and eff_sid:
+            existing = self._get_run_by_statement_id(eff_sid)
+
+        if existing:
+            summary = dict(existing.get("summary") or {})
+            summary["manual_completed"] = True
+            summary["completed_at"] = now_iso
+            summary["completed_note"] = note
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE statement_runs
+                    SET status = 'completed', summary_json = ?, ran_at = ?
+                    WHERE id = ?
+                    """,
+                    (json.dumps(summary, ensure_ascii=False), now_iso, int(existing["id"])),
+                )
+            updated_run = dict(existing)
+            updated_run["status"] = "completed"
+            updated_run["summary"] = summary
+            updated_run["ran_at"] = now_iso
+            return {
+                "status": "ok",
+                "run": updated_run,
+                "message": f"✅ 已將「{updated_run.get('bank') or bank} {updated_run.get('period') or period}」標記為已完成",
+            }
+
+        cache_mid = eff_mid or (f"notion:{eff_sid}" if eff_sid else f"manual:{source_id}:{bank}:{period}")
+        eff_bank = str(bank or "").strip()
+        if not eff_bank and source_id:
+            try:
+                eff_bank = str(self._get_source(source_id).get("bank") or "")
+            except Exception:
+                pass
+        eff_period = str(period or "").strip() or _extract_period_from_statement_ref(eff_sid)
+        summary = {
+            "manual_completed": True,
+            "completed_at": now_iso,
+            "completed_note": note,
+        }
+        if eff_sid:
+            summary["statement_id"] = eff_sid
+        self._save_run(
+            message_id=cache_mid,
+            source_id=str(source_id or "").strip(),
+            bank=eff_bank,
+            kind=str(kind or "credit_card"),
+            period=eff_period,
+            filename=str(filename or "").strip(),
+            statement_id=eff_sid,
+            status="completed",
+            lines_total=0,
+            matched=0,
+            ambiguous=0,
+            unmatched=0,
+            candidates_created=0,
+            summary=summary,
+        )
+        saved_run = self._get_runs_by_message_id().get(cache_mid)
+        return {
+            "status": "ok",
+            "run": saved_run,
+            "message": f"✅ 已將「{eff_bank} {eff_period}」標記為已完成",
+        }
+
+    def unmark_statement_completed(
+        self,
+        *,
+        message_id: str = "",
+        statement_id: str = "",
+    ) -> dict[str, Any]:
+        """Revert manual completed flag; deletes placeholder run if never imported to Notion."""
+        eff_mid = str(message_id or "").strip()
+        eff_sid = str(statement_id or "").strip()
+        existing: dict[str, Any] | None = None
+        if eff_mid:
+            existing = self._get_runs_by_message_id().get(eff_mid)
+        if not existing and eff_sid:
+            existing = self._get_run_by_statement_id(eff_sid)
+        if not existing:
+            return {"status": "ok", "run": None, "message": "↩️ 已恢復為未完成"}
+
+        has_stmt_id = bool(str(existing.get("statement_id") or "").strip())
+        if not has_stmt_id:
+            with self._connect() as conn:
+                conn.execute("DELETE FROM statement_runs WHERE id = ?", (int(existing["id"]),))
+            return {
+                "status": "ok",
+                "run": None,
+                "message": f"↩️ 已取消「{existing.get('bank') or ''} {existing.get('period') or ''}」的已完成標記",
+            }
+
+        summary = dict(existing.get("summary") or {})
+        summary.pop("manual_completed", None)
+        summary.pop("completed_at", None)
+        summary.pop("completed_note", None)
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE statement_runs SET status = 'ok', summary_json = ? WHERE id = ?",
+                (json.dumps(summary, ensure_ascii=False), int(existing["id"])),
+            )
+        reopened = dict(existing)
+        reopened["status"] = "ok"
+        reopened["summary"] = summary
+        return {
+            "status": "ok",
+            "run": reopened,
+            "message": f"↩️ 已取消「{existing.get('bank') or ''} {existing.get('period') or ''}」的已完成標記",
+        }
 
     def _download_attachment_bytes(self, message_id: str, attachment_id: str) -> bytes:
         res = _gws_json(
@@ -1924,6 +2110,8 @@ class StatementPdfRunner:
             "bank": bank,
             "period": period,
             "filename": filename,
+            "run_status": str((run or {}).get("status") or ""),
+            "manual_completed": bool((run or {}).get("status") == "completed" or summary.get("manual_completed")),
             "default_target_card": default_target_card,
             "bank_methods": bank_methods,
             "bill_payment": bill_payment,
@@ -2380,6 +2568,8 @@ class StatementPdfRunner:
                 "ran_at": str(d.get("ran_at") or ""),
                 "imported_at": str(d.get("ran_at") or ""),
                 "has_local_run": True,
+                "run_status": str(d.get("status") or ""),
+                "manual_completed": bool(d.get("status") == "completed" or summ.get("manual_completed")),
                 "counts": {
                     "lines_total": int(d.get("lines_total") or 0),
                     "matched": int(d.get("matched") or 0),
@@ -2420,6 +2610,8 @@ class StatementPdfRunner:
                     "ran_at": "",
                     "imported_at": str(row.get("imported_at") or ""),
                     "has_local_run": False,
+                    "run_status": "",
+                    "manual_completed": False,
                     "counts": None,
                     "billing_summary": {},
                     "computed_totals": {},

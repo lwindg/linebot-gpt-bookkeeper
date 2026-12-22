@@ -66,6 +66,9 @@ class _FakeRunner:
         self.reopen_calls: list[dict[str, Any]] = []
         self.pay_calls: list[dict[str, Any]] = []
         self.rerun_calls: list[dict[str, Any]] = []
+        self.list_recent_calls: list[dict[str, Any]] = []
+        self.mark_completed_calls: list[dict[str, Any]] = []
+        self.unmark_completed_calls: list[dict[str, Any]] = []
         self.process_result: dict[str, Any] = {
             "status": "ok",
             "statement_id": "taishin-2026-12",
@@ -187,7 +190,32 @@ class _FakeRunner:
         }
 
     def list_recent_statements(self, *, days: int = 50, source_id: str | None = None) -> list[dict[str, Any]]:
+        self.list_recent_calls.append({"days": days, "source_id": source_id})
         return list(self.recent_statements)
+
+    def mark_statement_completed(self, **kwargs) -> dict[str, Any]:
+        self.mark_completed_calls.append(kwargs)
+        return {
+            "status": "ok",
+            "run": {
+                "message_id": kwargs.get("message_id", ""),
+                "source_id": kwargs.get("source_id", ""),
+                "bank": kwargs.get("bank", ""),
+                "period": kwargs.get("period", ""),
+                "statement_id": kwargs.get("statement_id", ""),
+                "status": "completed",
+            },
+            "message": f"✅ 已將「{kwargs.get('bank', '')} {kwargs.get('period', '')}」標記為已完成",
+        }
+
+    def unmark_statement_completed(self, **kwargs) -> dict[str, Any]:
+        self.unmark_completed_calls.append(kwargs)
+        sid = kwargs.get("statement_id", "")
+        return {
+            "status": "ok",
+            "run": {"statement_id": sid, "status": "ok"} if sid else None,
+            "message": "↩️ 已取消已完成標記",
+        }
 
     def list_credit_card_history(self, *, period: str | None = None, bank: str | None = None) -> dict[str, Any]:
         return {
@@ -317,6 +345,15 @@ def test_cc_recent_menu_and_new_statement_reconcile_flow():
     taishin_btn = next(b for b in btns if "台新 2026-12" in b["text"])
     flow.handle_callback(cb_id="cb1", chat_id=99, user_id="u1", message_id=101, data=taishin_btn["callback_data"])
 
+    # Tapping an unprocessed statement first offers action options (Run PDF reconcile vs Mark Completed)
+    assert len(runner.process_calls) == 0
+    opt_view = bot.edited[-1]
+    opt_btns = _all_buttons(opt_view["reply_markup"])
+    assert any("標記為已完成" in b["text"] for b in opt_btns)
+    run_btn = next(b for b in opt_btns if "解密 PDF 並執行對帳" in b["text"])
+
+    flow.handle_callback(cb_id="cb1b", chat_id=99, user_id="u1", message_id=101, data=run_btn["callback_data"])
+
     assert len(runner.process_calls) == 1
     assert runner.process_calls[0]["source_id"] == "taishin_cc"
     assert runner.process_calls[0]["notify_telegram"] is False
@@ -343,10 +380,110 @@ def test_cc_already_exists_offers_view_and_force():
     taishin_btn = next(b for b in _all_buttons(bot.edited[-1]["reply_markup"]) if "台新 2026-12" in b["text"])
 
     flow.handle_callback(cb_id="cb1", chat_id=99, user_id="u1", message_id=101, data=taishin_btn["callback_data"])
+    run_btn = next(b for b in _all_buttons(bot.edited[-1]["reply_markup"]) if "解密 PDF 並執行對帳" in b["text"])
+    flow.handle_callback(cb_id="cb2", chat_id=99, user_id="u1", message_id=101, data=run_btn["callback_data"])
     last_edit = bot.edited[-1]
     btns = _all_buttons(last_edit["reply_markup"])
     assert any("檢視既有帳單明細" in b["text"] for b in btns)
     assert any("強制重新匯入對帳" in b["text"] for b in btns)
+
+
+def test_cc_recent_menu_uses_cache_on_back_and_refreshes_on_explicit_rescan():
+    bot = _FakeBot()
+    runner = _FakeRunner()
+    flow = CreditCardTelegramFlow(bot, runner_factory=lambda: runner, scanner_factory=_FakeScanner)
+
+    # First /cc scans Gmail once
+    flow.handle_command(chat_id=99, user_id="u1", text="/cc")
+    assert len(runner.list_recent_calls) == 1
+    taishin_btn = next(b for b in _all_buttons(bot.edited[-1]["reply_markup"]) if "台新 2026-12" in b["text"])
+
+    # Tap into unprocessed statement -> click Back to recent menu
+    flow.handle_callback(cb_id="c1", chat_id=99, user_id="u1", message_id=101, data=taishin_btn["callback_data"])
+    back_btn = next(b for b in _all_buttons(bot.edited[-1]["reply_markup"]) if "回近期帳單" in b["text"])
+    flow.handle_callback(cb_id="c2", chat_id=99, user_id="u1", message_id=101, data=back_btn["callback_data"])
+
+    # Still only 1 Gmail scan! Returned instantaneously from cache
+    assert len(runner.list_recent_calls) == 1
+    assert "快取" in bot.edited[-1]["text"]
+
+    # Clicking explicit rescan button forces a fresh Gmail scan
+    rescan_btn = next(b for b in _all_buttons(bot.edited[-1]["reply_markup"]) if "重新掃描 Gmail" in b["text"])
+    flow.handle_callback(cb_id="c3", chat_id=99, user_id="u1", message_id=101, data=rescan_btn["callback_data"])
+    assert len(runner.list_recent_calls) == 2
+
+
+def test_cc_mark_and_unmark_completed_on_unprocessed_and_overview_statements():
+    bot = _FakeBot()
+    runner = _FakeRunner()
+    flow = CreditCardTelegramFlow(bot, runner_factory=lambda: runner, scanner_factory=_FakeScanner)
+
+    # 1) Unprocessed Gmail statement -> mark completed -> return to cached menu shows ✅ (已完成)
+    flow.handle_command(chat_id=99, user_id="u1", text="/cc")
+    taishin_btn = next(b for b in _all_buttons(bot.edited[-1]["reply_markup"]) if "台新 2026-12" in b["text"])
+    flow.handle_callback(cb_id="m1", chat_id=99, user_id="u1", message_id=101, data=taishin_btn["callback_data"])
+    done_btn = next(b for b in _all_buttons(bot.edited[-1]["reply_markup"]) if "標記為已完成" in b["text"])
+    flow.handle_callback(cb_id="m2", chat_id=99, user_id="u1", message_id=101, data=done_btn["callback_data"])
+    assert len(runner.mark_completed_calls) == 1
+    assert "已標記為已完成" in bot.edited[-1]["text"]
+
+    # Return to recent menu without rescanning Gmail -> badge updated to ✅ 台新 2026-12（已完成）
+    back_btn = next(b for b in _all_buttons(bot.edited[-1]["reply_markup"]) if "回近期帳單" in b["text"])
+    flow.handle_callback(cb_id="m3", chat_id=99, user_id="u1", message_id=101, data=back_btn["callback_data"])
+    assert len(runner.list_recent_calls) == 1
+    menu_btns = _all_buttons(bot.edited[-1]["reply_markup"])
+    completed_btn = next(b for b in menu_btns if "台新 2026-12" in b["text"])
+    assert "✅ 台新 2026-12（已完成）" in completed_btn["text"]
+
+    # Tap back in -> unmark completed -> badge returns to 🆕
+    flow.handle_callback(cb_id="m4", chat_id=99, user_id="u1", message_id=101, data=completed_btn["callback_data"])
+    undone_btn = next(b for b in _all_buttons(bot.edited[-1]["reply_markup"]) if "取消已完成標記" in b["text"])
+    flow.handle_callback(cb_id="m5", chat_id=99, user_id="u1", message_id=101, data=undone_btn["callback_data"])
+    assert len(runner.unmark_completed_calls) == 1
+    back_btn2 = next(b for b in _all_buttons(bot.edited[-1]["reply_markup"]) if "回近期帳單" in b["text"])
+    flow.handle_callback(cb_id="m6", chat_id=99, user_id="u1", message_id=101, data=back_btn2["callback_data"])
+    assert any("🆕 台新 2026-12" in b["text"] for b in _all_buttons(bot.edited[-1]["reply_markup"]))
+
+    # 2) Imported statement overview with actionable lines -> mark completed -> unmark
+    flow.show_statement_overview(chat_id=99, statement_id="taishin-2026-12")
+    sdone_btn = next(b for b in _all_buttons(bot.sent[-1]["reply_markup"]) if "標記此帳單已完成" in b["text"])
+    flow.handle_callback(cb_id="s1", chat_id=99, user_id="u1", message_id=110, data=sdone_btn["callback_data"])
+    assert "已手動標記為已完成" in bot.edited[-1]["text"]
+    assert any("取消已完成標記" in b["text"] for b in _all_buttons(bot.edited[-1]["reply_markup"]))
+
+
+def test_cc_zero_due_statement_shows_exempt_payment_line():
+    bot = _FakeBot()
+    runner = _FakeRunner()
+    runner.details_map["dbs-2026-11"] = {
+        "status": "ok",
+        "statement_id": "dbs-2026-11",
+        "statement_page_id": "stmt-dbs-11",
+        "bank": "星展",
+        "period": "2026-11",
+        "default_target_card": "星展永續卡",
+        "bill_payment": None,
+        "counts": {"lines_total": 1, "matched": 0, "ambiguous": 0, "unmatched": 0, "ignored": 1},
+        "billing_summary": {"total_due": 0.0, "previous_balance": 400.0, "payment_received": 400.0},
+        "computed_totals": {"charges_total": 0.0, "credits_total": 0.0, "net_lines_total": 0.0, "payment_ack_total": -400.0},
+        "lines": [
+            {
+                "page_id": "dbs-line-1",
+                "date": "2026-10-30",
+                "description": "ATM/網路繳款/本行帳戶繳款",
+                "twd_amount": -400.0,
+                "currency": "TWD",
+                "foreign_amount": None,
+                "payment_method": "星展永續卡",
+                "status": "ignored",
+            }
+        ],
+    }
+    flow = CreditCardTelegramFlow(bot, runner_factory=lambda: runner, scanner_factory=_FakeScanner)
+    flow.show_statement_overview(chat_id=99, statement_id="dbs-2026-11")
+    text = bot.sent[-1]["text"]
+    assert "本期免繳（應繳 NT$0）" in text
+    assert "所有消費明細都已處理完成" in text
 
 
 def test_cc_line_review_link_edit_book_ignore_and_pay_bill():

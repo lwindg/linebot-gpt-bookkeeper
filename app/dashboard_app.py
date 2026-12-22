@@ -415,6 +415,44 @@ def create_dashboard_app(
         except Exception as exc:
             return jsonify({"status": "error", "message": str(exc)}), 500
 
+    @app.post("/api/statements/mark-completed")
+    def api_statements_mark_completed():
+        body = request.get_json(silent=True) or {}
+        completed = bool(body.get("completed", True))
+        source_id = str(body.get("source_id") or "").strip()
+        message_id = str(body.get("message_id") or "").strip()
+        bank = str(body.get("bank") or "").strip()
+        period = str(body.get("period") or "").strip()
+        filename = str(body.get("filename") or "").strip()
+        statement_id = str(body.get("statement_id") or "").strip()
+        kind = str(body.get("kind") or "credit_card").strip() or "credit_card"
+        if not message_id and not statement_id:
+            return jsonify({"status": "error", "message": "缺少 message_id 或 statement_id"}), 400
+        try:
+            runner = StatementPdfRunner(
+                db_path=db_path,
+                password_path=password_path,
+                rules_path=rules_path,
+            )
+            if completed:
+                res = runner.mark_statement_completed(
+                    source_id=source_id,
+                    message_id=message_id,
+                    bank=bank,
+                    period=period,
+                    filename=filename,
+                    statement_id=statement_id,
+                    kind=kind,
+                )
+            else:
+                res = runner.unmark_statement_completed(
+                    message_id=message_id,
+                    statement_id=statement_id,
+                )
+            return jsonify(res)
+        except Exception as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 500
+
     @app.get("/api/statements/history")
     def api_statements_history():
         period = (request.args.get("period") or "").strip() or None

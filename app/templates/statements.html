@@ -1013,6 +1013,12 @@
     function formatRunStatusCell(s) {
       const hasNotion = Array.isArray(s.notion_existing) && s.notion_existing.length > 0;
       if (s.run) {
+        if (s.run.status === 'completed') {
+          if (s.run.statement_id) {
+            return `<span class="tag emerald">✅ 已完成</span> <span class="hint">（手動標記，明細 ${s.run.lines_total} 筆）</span>`;
+          }
+          return `<span class="tag emerald">✅ 已完成</span> <span class="hint">（已手動處理）</span>`;
+        }
         const amb = Number(s.run.ambiguous || 0);
         const unm = Number(s.run.unmatched || 0);
         const ambHtml = amb > 0 ? `<span class="tag amber">需確認 ${amb}</span>` : `需確認 0`;
@@ -1053,9 +1059,17 @@
               filename: s.filename,
             };
           }
-          const needsAttention = s.run && ((Number(s.run.ambiguous || 0) + Number(s.run.unmatched || 0)) > 0);
+          const isManualCompleted = Boolean(s.run && s.run.status === 'completed');
+          const needsAttention = s.run && !isManualCompleted && ((Number(s.run.ambiguous || 0) + Number(s.run.unmatched || 0)) > 0);
           const reviewBtn = (s.kind === 'credit_card' && reviewStmtId)
             ? `<button class="small ${needsAttention ? 'amber' : ''}" onclick="openStatementReviewByKey('${esc(reviewStmtId)}')">🔍 核對明細</button> `
+            : '';
+          const completeBtn = (s.kind === 'credit_card')
+            ? (isManualCompleted
+                ? `<button class="small" onclick="toggleStatementCompleted('${esc(s.source_id)}', '${esc(s.message_id)}', '${esc(s.bank)}', '${esc(s.period)}', '${esc(s.filename)}', '${esc(reviewStmtId)}', false, this)">↩️ 取消完成</button> `
+                : ((!reviewStmtId || needsAttention)
+                    ? `<button class="small" onclick="toggleStatementCompleted('${esc(s.source_id)}', '${esc(s.message_id)}', '${esc(s.bank)}', '${esc(s.period)}', '${esc(s.filename)}', '${esc(reviewStmtId)}', true, this)">✅ 標記已完成</button> `
+                    : ''))
             : '';
           const btnText = s.kind === 'credit_card' ? '⚡ 解密並跑 /cc 對帳' : '🔍 解密並掃描補漏';
           return `
@@ -1068,6 +1082,7 @@
               <td data-stmt-status="${esc(reviewStmtId)}">${formatRunStatusCell(s)}</td>
               <td style="text-align:right;white-space:nowrap;">
                 ${reviewBtn}
+                ${completeBtn}
                 <button class="small ${(hasNotion || s.run) ? '' : 'primary'}" onclick="runStatement('${esc(s.source_id)}', '${esc(s.message_id)}', this, false)">${btnText}</button>
               </td>
             </tr>`;
@@ -1078,6 +1093,35 @@
         return null;
       }
     }
+
+    window.toggleStatementCompleted = async function(sourceId, messageId, bank, period, filename, statementId, completed, btn) {
+      if (btn) btn.disabled = true;
+      try {
+        const resp = await fetch('/api/statements/mark-completed', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source_id: sourceId,
+            message_id: messageId,
+            bank,
+            period,
+            filename,
+            statement_id: statementId,
+            completed: !!completed,
+          }),
+        });
+        const res = await resp.json();
+        showToast(res.message || (completed ? '✅ 已標記為已完成' : '↩️ 已取消已完成標記'));
+        if (resp.ok) {
+          await Promise.all([loadStatements(), loadCreditCardHistory()]);
+        } else if (btn) {
+          btn.disabled = false;
+        }
+      } catch (e) {
+        showToast('❌ ' + e.message);
+        if (btn) btn.disabled = false;
+      }
+    };
 
     window.runStatement = async function(sourceId, messageId, btn, force = false) {
       btn.disabled = true;

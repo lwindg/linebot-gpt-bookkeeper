@@ -150,6 +150,22 @@ def test_normalize_billing_summary_and_line_totals():
     assert totals["net_lines_total"] == 3295.0
     assert totals["payment_ack_total"] == -8000.0
 
+    # DBS prior-month payment line should count in payment_ack_total, not credits_total
+    dbs_totals = compute_statement_line_totals(
+        [{"description": "ATM/網路繳款/本行帳戶繳款", "twd_amount": -400}]
+    )
+    assert dbs_totals["charges_total"] == 0.0
+    assert dbs_totals["credits_total"] == 0.0
+    assert dbs_totals["net_lines_total"] == 0.0
+    assert dbs_totals["payment_ack_total"] == -400.0
+
+    # Cashback mentioning 代扣繳 MUST remain in credits_total, not payment_ack_total
+    cb_totals = compute_statement_line_totals(
+        [{"description": "刷卡現金回饋-聯邦綠卡生活代扣繳回饋", "twd_amount": -23}]
+    )
+    assert cb_totals["credits_total"] == -23.0
+    assert cb_totals["payment_ack_total"] == 0.0
+
 
 def _fake_notion_line(
     page_id: str,
@@ -551,3 +567,62 @@ def test_book_statement_bill_payment_dual_entry(tmp_path, monkeypatch):
         assert det["default_target_card"] == "富邦 Costco"
         assert det["bill_payment"]["amount"] == 8857.0
         assert det["bill_payment"]["payer_account"] == "合庫"
+
+
+def test_recent_statements_sqlite_cache_and_mark_completed(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    db_path = tmp_path / "ledger.db"
+    runner = StatementPdfRunner(db_path=db_path, api_key="test-key")
+
+    runner._save_recent_statements_cache(
+        days=50,
+        fetched_at="2099-01-01T10:00:00+08:00",
+        items=[
+            {
+                "source_id": "dbs_cc",
+                "bank": "星展",
+                "kind": "credit_card",
+                "label": "星展銀行信用卡",
+                "message_id": "msg-dbs-11",
+                "period": "2026-11",
+                "filename": "dbs_202611.pdf",
+                "notion_existing": [],
+            }
+        ],
+    )
+    cached = runner.get_cached_recent_statements(days=50, max_age_seconds=1800)
+    assert cached is not None
+    assert len(cached["statements"]) == 1
+    assert cached["statements"][0]["run"] is None
+
+    # Mark unprocessed statement completed via dashboard API
+    app = create_dashboard_app(db_path=db_path)
+    client = app.test_client()
+    r_done = client.post(
+        "/api/statements/mark-completed",
+        json={
+            "source_id": "dbs_cc",
+            "message_id": "msg-dbs-11",
+            "bank": "星展",
+            "period": "2026-11",
+            "filename": "dbs_202611.pdf",
+            "completed": True,
+        },
+    )
+    assert r_done.status_code == 200
+    assert r_done.get_json()["run"]["status"] == "completed"
+
+    # Cached recent statements now overlay fresh run status == completed
+    cached2 = runner.get_cached_recent_statements(days=50, max_age_seconds=1800)
+    assert cached2 is not None
+    assert cached2["statements"][0]["run"]["status"] == "completed"
+
+    # Unmark completed deletes placeholder run
+    r_undone = client.post(
+        "/api/statements/mark-completed",
+        json={"message_id": "msg-dbs-11", "completed": False},
+    )
+    assert r_undone.status_code == 200
+    cached3 = runner.get_cached_recent_statements(days=50, max_age_seconds=1800)
+    assert cached3 is not None
+    assert cached3["statements"][0]["run"] is None

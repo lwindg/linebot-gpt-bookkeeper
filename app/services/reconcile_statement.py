@@ -287,10 +287,42 @@ def _line_desc(props: dict[str, Any]) -> str:
     return _rt_plain(props.get("消費明細") or {}) or _title_plain(props.get("Name") or {})
 
 
-def _is_payment_ack_line(desc: str) -> bool:
+_NEGATIVE_PAYMENT_SETTLEMENT_KEYWORDS = (
+    "繳款",
+    "自動扣繳",
+    "自行扣款",
+    "代扣款",
+    "活儲扣繳",
+    "帳戶扣繳",
+    "扣繳卡費",
+    "全國繳費網",
+    "ebill",
+)
+
+_REFUND_DESC_KEYWORDS = (
+    "退款",
+    "退貨",
+    "退刷",
+    "刷退",
+)
+
+
+def _is_payment_ack_line(desc: str, *, amount_twd: float | None = None) -> bool:
     t = (desc or "").strip()
+    if not t:
+        return False
+    if _is_cashback_or_rebate_desc(t):
+        return False
     keywords = ("上期繳款已入帳", "本期繳款已入帳", "繳款已入帳")
-    return any(k in t for k in keywords)
+    if any(k in t for k in keywords):
+        return True
+    if amount_twd is not None and float(amount_twd) < 0:
+        norm = t.replace(" ", "").lower()
+        if any(k in norm for k in _REFUND_DESC_KEYWORDS):
+            return False
+        if any(k in norm for k in _NEGATIVE_PAYMENT_SETTLEMENT_KEYWORDS):
+            return True
+    return False
 
 
 def _should_ignore_negative_transfer(*, amount_twd: float | None, desc: str) -> bool:
@@ -562,7 +594,8 @@ def reconcile_statement(*, statement_id: str, period: str, payment_methods: list
             continue
 
         desc = _line_desc(props)
-        if _is_payment_ack_line(desc):
+        twd_raw = _number(props.get("新臺幣金額") or {})
+        if _is_payment_ack_line(desc, amount_twd=twd_raw):
             _notion_patch_page(
                 pid,
                 {

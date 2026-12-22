@@ -39,6 +39,7 @@ logger = logging.getLogger("tg_bk_bot.cc")
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 DEFAULT_PAYER_ACCOUNTS = ["合庫", "台新 Richart", "大戶網銀"]
 EDIT_SESSION_TTL_SEC = 900  # 15 minutes
+RECENT_MENU_CACHE_TTL_SEC = 1800  # 30 minutes
 
 _CANCEL_WORDS = {"取消", "cancel", "/cancel", "算了", "不要", "結束", "退出"}
 _CC_TRIGGER_PHRASES = {
@@ -184,6 +185,8 @@ class CreditCardTelegramFlow:
         self._drafts: dict[str, dict[str, Any]] = {}
         self._edit_state: dict[str, dict[str, Any]] = {}
         self._batch_excluded: dict[str, set[str]] = {}
+        self._recent_cache: dict[int, dict[str, Any]] = {}
+        self._last_recent_days: int = 50
 
     def _next_key(self) -> str:
         self._seq += 1
@@ -267,13 +270,104 @@ class CreditCardTelegramFlow:
         if arg in ("history", "hist", "歷史"):
             self.send_history_menu(chat_id)
             return
+        if arg in ("refresh", "reload", "rescan", "重新整理", "重新掃描"):
+            self.send_recent_menu(chat_id, days=self._last_recent_days, force_refresh=True)
+            return
         days = 50
         if arg:
             try:
                 days = max(1, min(180, int(arg)))
             except ValueError:
                 days = 50
-        self.send_recent_menu(chat_id, days=days)
+        self.send_recent_menu(chat_id, days=days, force_refresh=False)
+
+    def _get_cached_recent_statements(self, *, days: int, runner: Any) -> dict[str, Any] | None:
+        """Return cached recent statements from in-memory L1 or SQLite L2 if fresh."""
+        runs_map: dict[str, Any] | None = None
+        if hasattr(runner, "_get_runs_by_message_id"):
+            try:
+                runs_map = runner._get_runs_by_message_id()
+            except Exception:
+                runs_map = None
+
+        cached = self._recent_cache.get(days)
+        if cached and (time.time() - float(cached.get("fetched_at") or 0)) <= RECENT_MENU_CACHE_TTL_SEC:
+            items = []
+            for raw_it in cached.get("items") or []:
+                it = dict(raw_it)
+                if runs_map is not None:
+                    mid = str(it.get("message_id") or "")
+                    if mid in runs_map:
+                        it["run"] = runs_map[mid]
+                    elif mid:
+                        it["run"] = None
+                items.append(it)
+            cached["items"] = items
+            return {
+                "fetched_at_label": str(cached.get("fetched_at_label") or ""),
+                "items": items,
+            }
+
+        if hasattr(runner, "get_cached_recent_statements"):
+            try:
+                l2 = runner.get_cached_recent_statements(days=days, max_age_seconds=RECENT_MENU_CACHE_TTL_SEC)
+            except Exception:
+                l2 = None
+            if isinstance(l2, dict) and isinstance(l2.get("statements"), list):
+                fetched_iso = str(l2.get("fetched_at") or "")
+                label = fetched_iso[11:16] if len(fetched_iso) >= 16 and fetched_iso[10] == "T" else ""
+                items = list(l2["statements"])
+                self._recent_cache[days] = {
+                    "fetched_at": time.time(),
+                    "fetched_at_label": label,
+                    "items": items,
+                }
+                return {"fetched_at_label": label, "items": items}
+        return None
+
+    def _sync_recent_item_run(
+        self,
+        *,
+        message_id: str = "",
+        statement_id: str = "",
+        run: dict[str, Any] | None = None,
+        clear_run: bool = False,
+        counts: dict[str, int] | None = None,
+        status: str | None = None,
+    ) -> None:
+        """Keep in-memory Gmail items and recent menu cache aligned with latest run status."""
+        def _apply(it: dict[str, Any]) -> None:
+            it_mid = str(it.get("message_id") or "")
+            it_sid = str((it.get("run") or {}).get("statement_id") or "")
+            if not it_sid and it.get("notion_existing"):
+                it_sid = str((it["notion_existing"][0] or {}).get("statement_id") or "")
+            matched = (message_id and it_mid == message_id) or (statement_id and it_sid == statement_id)
+            if not matched:
+                return
+            if clear_run:
+                it["run"] = None
+                return
+            if run is not None:
+                it["run"] = dict(run)
+                return
+            cur_run = dict(it.get("run") or {})
+            if statement_id and not cur_run.get("statement_id"):
+                cur_run["statement_id"] = statement_id
+            if isinstance(counts, dict):
+                cur_run["lines_total"] = int(counts.get("lines_total", cur_run.get("lines_total") or 0))
+                cur_run["matched"] = int(counts.get("matched", cur_run.get("matched") or 0))
+                cur_run["ambiguous"] = int(counts.get("ambiguous", cur_run.get("ambiguous") or 0))
+                cur_run["unmatched"] = int(counts.get("unmatched", cur_run.get("unmatched") or 0))
+            if status is not None:
+                cur_run["status"] = status
+            if cur_run:
+                it["run"] = cur_run
+
+        for it in self._gmail_items.values():
+            _apply(it)
+        for bucket in self._recent_cache.values():
+            for it in bucket.get("items") or []:
+                _apply(it)
 
     def _send_loading(self, chat_id: int | str, text: str, *, edit_message_id: int | None = None) -> int | None:
         """Show an immediate visible loading state (and clear stale buttons while processing)."""
@@ -293,20 +387,41 @@ class CreditCardTelegramFlow:
         *,
         days: int = 50,
         edit_message_id: int | None = None,
+        force_refresh: bool = False,
     ) -> None:
-        self.bot.send_chat_action(chat_id, "typing")
-        target_mid = self._send_loading(
-            chat_id,
-            f"⏳ 正在查詢近 {days} 天 Gmail 信用卡帳單，請稍候…",
-            edit_message_id=edit_message_id,
-        )
-        try:
-            runner = self._runner_factory()
-            stmts = runner.list_recent_statements(days=days)
-        except Exception as exc:
-            logger.exception("Failed listing recent statements")
-            self._render_or_send(chat_id, f"❌ 無法取得近期信用卡帳單：{exc}", edit_message_id=target_mid)
-            return
+        self._last_recent_days = days
+        runner = self._runner_factory()
+        used_cache = False
+        fetched_label = ""
+        target_mid = edit_message_id
+        stmts: list[dict[str, Any]] | None = None
+
+        if not force_refresh:
+            cached = self._get_cached_recent_statements(days=days, runner=runner)
+            if cached is not None:
+                used_cache = True
+                fetched_label = str(cached.get("fetched_at_label") or "")
+                stmts = list(cached.get("items") or [])
+
+        if stmts is None:
+            self.bot.send_chat_action(chat_id, "typing")
+            target_mid = self._send_loading(
+                chat_id,
+                f"⏳ 正在查詢近 {days} 天 Gmail 信用卡帳單，請稍候…",
+                edit_message_id=edit_message_id,
+            )
+            try:
+                stmts = runner.list_recent_statements(days=days)
+            except Exception as exc:
+                logger.exception("Failed listing recent statements")
+                self._render_or_send(chat_id, f"❌ 無法取得近期信用卡帳單：{exc}", edit_message_id=target_mid)
+                return
+            fetched_label = datetime.now(TAIPEI_TZ).strftime("%H:%M")
+            self._recent_cache[days] = {
+                "fetched_at": time.time(),
+                "fetched_at_label": fetched_label,
+                "items": list(stmts or []),
+            }
 
         cc_stmts = [s for s in (stmts or []) if s.get("kind") == "credit_card"]
         cc_stmts.sort(
@@ -321,7 +436,9 @@ class CreditCardTelegramFlow:
             period = str(item.get("period") or "")
             run = item.get("run") or {}
             notion_ex = item.get("notion_existing") or []
-            if run.get("statement_id"):
+            if run.get("status") == "completed":
+                badge = f"✅ {bank} {period}（已完成）"
+            elif run.get("statement_id"):
                 pending_cnt = int(run.get("unmatched") or 0) + int(run.get("ambiguous") or 0)
                 if pending_cnt == 0 and int(run.get("lines_total") or 0) > 0:
                     badge = f"✅ {bank} {period}（已全對）"
@@ -330,23 +447,24 @@ class CreditCardTelegramFlow:
             elif notion_ex:
                 badge = f"📋 {bank} {period}（已匯入）"
             else:
-                badge = f"🆕 {bank} {period}（點此對帳）"
+                badge = f"🆕 {bank} {period}（未對帳）"
             buttons.append([{"text": badge, "callback_data": f"cc:g:{gk}"}])
 
+        cache_tag = f"｜快取 {fetched_label}" if used_cache and fetched_label else ""
         if not cc_stmts:
-            text = f"💳 近 {days} 天 Gmail 未找到信用卡電子帳單 PDF。\n可擴大搜尋天數或查看歷史已匯入帳單："
+            text = f"💳 近 {days} 天 Gmail 未找到信用卡電子帳單 PDF{cache_tag}。\n可擴大搜尋天數或查看歷史已匯入帳單："
             buttons.append([{"text": "🔍 擴大搜尋近 90 天", "callback_data": "cc:menu:90"}])
         else:
             text = (
-                f"💳 近期信用卡帳單（近 {days} 天 Gmail，共 {len(cc_stmts)} 份）\n"
-                "• 🆕 新帳單：點選即自動解密 PDF 並對帳\n"
-                "• 📋 / ✅ 已匯入：點選可直接檢視明細、綁定或補記"
+                f"💳 近期信用卡帳單（近 {days} 天 Gmail，共 {len(cc_stmts)} 份{cache_tag}）\n"
+                "• 🆕 未對帳：點選可執行 PDF 對帳或直接標記已完成\n"
+                "• 📋 / ✅ 已處理：點選可直接檢視明細、補記或調整狀態"
             )
 
         buttons.append(
             [
                 {"text": "📚 歷史已匯入帳單", "callback_data": "cc:hist"},
-                {"text": "🔄 重新整理", "callback_data": f"cc:menu:{days}"},
+                {"text": "🔄 重新掃描 Gmail", "callback_data": f"cc:menu:{days}:r"},
             ]
         )
         self._render_or_send(
@@ -354,6 +472,52 @@ class CreditCardTelegramFlow:
             text,
             reply_markup={"inline_keyboard": buttons},
             edit_message_id=target_mid,
+        )
+
+    def show_gmail_statement_options(
+        self,
+        chat_id: int | str,
+        *,
+        gk: str,
+        edit_message_id: int | None = None,
+        banner: str = "",
+    ) -> None:
+        item = self._gmail_items.get(gk)
+        if not item:
+            self._render_or_send(chat_id, "⚠️ 選單已過期，請重新輸入 /cc。", edit_message_id=edit_message_id)
+            return
+
+        bank = str(item.get("bank") or item.get("label") or "信用卡")
+        period = str(item.get("period") or "")
+        filename = str(item.get("filename") or "—")
+        run = item.get("run") or {}
+        is_completed = run.get("status") == "completed"
+
+        lines_out: list[str] = []
+        if banner:
+            lines_out.append(banner)
+            lines_out.append("")
+        lines_out.append(f"💳 {bank} {period} 信用卡帳單")
+        lines_out.append(f"• 附件：{filename}")
+
+        buttons: list[list[dict[str, str]]] = []
+        if is_completed:
+            lines_out.append("• 狀態：✅ 已標記為已完成（未匯入標準對帳明細）")
+            lines_out.append("\n如需補跑標準對帳流程或恢復未對帳狀態，可點下方按鈕：")
+            buttons.append([{"text": "⚡ 改為解密 PDF 並執行對帳", "callback_data": f"cc:run:{gk}"}])
+            buttons.append([{"text": "↩️ 取消已完成標記", "callback_data": f"cc:undone:{gk}"}])
+        else:
+            lines_out.append("• 狀態：🆕 尚未用標準流程對帳")
+            lines_out.append("\n請選擇要執行的操作（若先前已手動核對完畢，可直接標記為已完成）：")
+            buttons.append([{"text": "⚡ 解密 PDF 並執行對帳", "callback_data": f"cc:run:{gk}"}])
+            buttons.append([{"text": "✅ 標記為已完成（已手動處理）", "callback_data": f"cc:done:{gk}"}])
+
+        buttons.append([{"text": "⬅️ 回近期帳單", "callback_data": f"cc:menu:{self._last_recent_days}"}])
+        self._render_or_send(
+            chat_id,
+            "\n".join(lines_out),
+            reply_markup={"inline_keyboard": buttons},
+            edit_message_id=edit_message_id,
         )
 
     def send_history_menu(
@@ -387,7 +551,9 @@ class CreditCardTelegramFlow:
             period = str(s.get("period") or "")
             title = f"{bank} {period}".strip() or str(s.get("title") or sid)
             counts = s.get("counts")
-            if isinstance(counts, dict):
+            if s.get("manual_completed") or s.get("run_status") == "completed":
+                label = f"✅ {title}（已完成）"
+            elif isinstance(counts, dict):
                 pending_cnt = int(counts.get("unmatched") or 0) + int(counts.get("ambiguous") or 0)
                 if pending_cnt == 0 and int(counts.get("lines_total") or 0) > 0:
                     label = f"✅ {title}（已全對）"
@@ -403,7 +569,7 @@ class CreditCardTelegramFlow:
             if stmts
             else "📚 目前尚無已匯入的信用卡帳單紀錄。"
         )
-        buttons.append([{"text": "⬅️ 回近期 Gmail 帳單", "callback_data": "cc:menu:50"}])
+        buttons.append([{"text": "⬅️ 回近期 Gmail 帳單", "callback_data": f"cc:menu:{self._last_recent_days}"}])
         self._render_or_send(
             chat_id,
             text,
@@ -473,6 +639,12 @@ class CreditCardTelegramFlow:
             logger.exception("Failed loading statement details for %s", statement_id)
             self._render_or_send(chat_id, f"❌ 無法讀取帳單明細：{exc}", edit_message_id=edit_message_id)
             return
+        self._sync_recent_item_run(
+            message_id=str(details.get("message_id") or message_id_gmail or ""),
+            statement_id=statement_id,
+            counts=details.get("counts"),
+            status="completed" if details.get("manual_completed") else None,
+        )
 
         bank = str(details.get("bank") or "信用卡")
         period = str(details.get("period") or "")
@@ -494,9 +666,12 @@ class CreditCardTelegramFlow:
                 f"• 繳卡費：✅ 已記 NT${round(float(bill_pay['amount'])):,}"
                 f"（{bill_pay.get('date') or ''} {bill_pay.get('payer_account') or ''}）"
             )
+        elif total_due is not None and float(total_due) <= 0:
+            pay_line = "• 繳卡費：✅ 本期免繳（應繳 NT$0）"
         else:
             pay_line = "• 繳卡費：⏳ 尚未記錄"
 
+        manual_completed = bool(details.get("manual_completed") or details.get("run_status") == "completed")
         actionable = self._actionable_lines(details)
         lines_out: list[str] = []
         if banner:
@@ -516,6 +691,8 @@ class CreditCardTelegramFlow:
                 pay_line,
             ]
         )
+        if manual_completed:
+            lines_out.append("• 狀態：✅ 已手動標記為已完成")
 
         if actionable:
             lines_out.append(f"\n待處理明細（共 {len(actionable)} 筆）：")
@@ -537,6 +714,10 @@ class CreditCardTelegramFlow:
             buttons.append(
                 [{"text": f"📝 逐筆對帳／補記（{len(actionable)} 筆）", "callback_data": f"cc:ls:{sk}:0"}]
             )
+        if manual_completed:
+            buttons.append([{"text": "↩️ 取消已完成標記", "callback_data": f"cc:sdone:{sk}:0"}])
+        elif actionable or int(counts.get("lines_total") or 0) == 0:
+            buttons.append([{"text": "✅ 標記此帳單已完成", "callback_data": f"cc:sdone:{sk}:1"}])
         pay_btn_label = "💳 再記繳卡費" if bill_pay else "💳 一鍵記繳卡費"
         buttons.append(
             [
@@ -551,7 +732,7 @@ class CreditCardTelegramFlow:
             buttons.append([{"text": "⚠️ 強制重匯 PDF", "callback_data": f"cc:rf:{eff_gk}"}])
         buttons.append(
             [
-                {"text": "⬅️ 回近期帳單", "callback_data": "cc:menu:50"},
+                {"text": "⬅️ 回近期帳單", "callback_data": f"cc:menu:{self._last_recent_days}"},
                 {"text": "📚 歷史帳單", "callback_data": "cc:hist"},
             ]
         )
@@ -963,6 +1144,7 @@ class CreditCardTelegramFlow:
                 "unmatched": sum(1 for x in lines if x.get("status") == "unmatched"),
                 "ignored": sum(1 for x in lines if x.get("status") == "ignored"),
             }
+        self._sync_recent_item_run(statement_id=statement_id, counts=details.get("counts"))
 
     # ------------------------------------------------------------------
     # Ignored lines list & reopen
@@ -1376,14 +1558,15 @@ class CreditCardTelegramFlow:
             return
 
         if action == "menu":
-            days = 50
+            days = self._last_recent_days
             if len(parts) > 2:
                 try:
                     days = max(1, min(180, int(parts[2])))
                 except ValueError:
-                    days = 50
-            self.bot.answer_callback(cb_id, "查詢帳單中…")
-            self.send_recent_menu(chat_id, days=days, edit_message_id=message_id)
+                    days = self._last_recent_days
+            force_refresh = len(parts) > 3 and parts[3] == "r"
+            self.bot.answer_callback(cb_id, "重新掃描 Gmail 中…" if force_refresh else "")
+            self.send_recent_menu(chat_id, days=days, edit_message_id=message_id, force_refresh=force_refresh)
             return
 
         if action == "hist":
@@ -1391,7 +1574,144 @@ class CreditCardTelegramFlow:
             self.send_history_menu(chat_id, edit_message_id=message_id)
             return
 
-        if action in ("g", "rf"):
+        if action == "g":
+            gk = parts[2] if len(parts) > 2 else ""
+            item = self._gmail_items.get(gk)
+            if not item:
+                self.bot.answer_callback(cb_id, "選單已過期，請重新輸入 /cc")
+                return
+            existing_sid = str((item.get("run") or {}).get("statement_id") or "")
+            if not existing_sid and item.get("notion_existing"):
+                existing_sid = str((item["notion_existing"][0] or {}).get("statement_id") or "")
+            if existing_sid:
+                self.bot.answer_callback(cb_id, "載入帳單明細…")
+                self._send_loading(
+                    chat_id,
+                    f"⏳ 正在從 Notion 載入「{item.get('bank') or '信用卡'} {item.get('period') or ''}」明細與對帳建議…",
+                    edit_message_id=message_id,
+                )
+                self.show_statement_overview(
+                    chat_id,
+                    statement_id=existing_sid,
+                    edit_message_id=message_id,
+                    gmail_key=gk,
+                    source_id=str(item.get("source_id") or ""),
+                    message_id_gmail=str(item.get("message_id") or ""),
+                    force_refresh=True,
+                )
+                return
+            self.bot.answer_callback(cb_id)
+            self.show_gmail_statement_options(chat_id, gk=gk, edit_message_id=message_id)
+            return
+
+        if action == "done":
+            gk = parts[2] if len(parts) > 2 else ""
+            item = self._gmail_items.get(gk)
+            if not item:
+                self.bot.answer_callback(cb_id, "選單已過期，請重新輸入 /cc")
+                return
+            runner = self._runner_factory()
+            res = runner.mark_statement_completed(
+                source_id=str(item.get("source_id") or ""),
+                message_id=str(item.get("message_id") or ""),
+                bank=str(item.get("bank") or ""),
+                period=str(item.get("period") or ""),
+                filename=str(item.get("filename") or ""),
+                kind=str(item.get("kind") or "credit_card"),
+            )
+            run_obj = res.get("run") or {
+                "message_id": str(item.get("message_id") or ""),
+                "source_id": str(item.get("source_id") or ""),
+                "bank": str(item.get("bank") or ""),
+                "period": str(item.get("period") or ""),
+                "status": "completed",
+                "statement_id": "",
+            }
+            self._sync_recent_item_run(message_id=str(item.get("message_id") or ""), run=run_obj)
+            self.bot.answer_callback(cb_id, "已標記為已完成")
+            self.show_gmail_statement_options(
+                chat_id,
+                gk=gk,
+                edit_message_id=message_id,
+                banner=str(res.get("message") or "✅ 已標記為已完成"),
+            )
+            return
+
+        if action == "undone":
+            gk = parts[2] if len(parts) > 2 else ""
+            item = self._gmail_items.get(gk)
+            if not item:
+                self.bot.answer_callback(cb_id, "選單已過期，請重新輸入 /cc")
+                return
+            runner = self._runner_factory()
+            res = runner.unmark_statement_completed(
+                message_id=str(item.get("message_id") or ""),
+                statement_id=str((item.get("run") or {}).get("statement_id") or ""),
+            )
+            if res.get("run"):
+                self._sync_recent_item_run(message_id=str(item.get("message_id") or ""), run=res["run"])
+            else:
+                self._sync_recent_item_run(message_id=str(item.get("message_id") or ""), clear_run=True)
+            self.bot.answer_callback(cb_id, "已取消已完成標記")
+            self.show_gmail_statement_options(
+                chat_id,
+                gk=gk,
+                edit_message_id=message_id,
+                banner=str(res.get("message") or "↩️ 已取消已完成標記"),
+            )
+            return
+
+        if action == "sdone":
+            sk = parts[2] if len(parts) > 2 else ""
+            flag = parts[3] if len(parts) > 3 else "1"
+            sid = self._stmt_key_to_id.get(sk)
+            if not sid:
+                self.bot.answer_callback(cb_id, "選單已過期，請重新輸入 /cc")
+                return
+            details = self._load_details(sid, force_refresh=False)
+            runner = self._runner_factory()
+            if flag == "1":
+                res = runner.mark_statement_completed(
+                    source_id=str(details.get("source_id") or ""),
+                    message_id=str(details.get("message_id") or ""),
+                    bank=str(details.get("bank") or ""),
+                    period=str(details.get("period") or ""),
+                    filename=str(details.get("filename") or ""),
+                    statement_id=sid,
+                )
+                details["run_status"] = "completed"
+                details["manual_completed"] = True
+                self._sync_recent_item_run(
+                    message_id=str(details.get("message_id") or ""),
+                    statement_id=sid,
+                    status="completed",
+                )
+                self.bot.answer_callback(cb_id, "已標記為已完成")
+                banner = str(res.get("message") or "✅ 已標記此帳單已完成")
+            else:
+                res = runner.unmark_statement_completed(
+                    message_id=str(details.get("message_id") or ""),
+                    statement_id=sid,
+                )
+                details["run_status"] = "ok"
+                details["manual_completed"] = False
+                self._sync_recent_item_run(
+                    message_id=str(details.get("message_id") or ""),
+                    statement_id=sid,
+                    status="ok",
+                )
+                self.bot.answer_callback(cb_id, "已取消已完成標記")
+                banner = str(res.get("message") or "↩️ 已取消已完成標記")
+            self.show_statement_overview(
+                chat_id,
+                statement_id=sid,
+                edit_message_id=message_id,
+                force_refresh=False,
+                banner=banner,
+            )
+            return
+
+        if action in ("run", "rf"):
             gk = parts[2] if len(parts) > 2 else ""
             item = self._gmail_items.get(gk)
             if not item:
@@ -1399,28 +1719,6 @@ class CreditCardTelegramFlow:
                 return
 
             force = action == "rf"
-            if not force:
-                existing_sid = str((item.get("run") or {}).get("statement_id") or "")
-                if not existing_sid and item.get("notion_existing"):
-                    existing_sid = str((item["notion_existing"][0] or {}).get("statement_id") or "")
-                if existing_sid:
-                    self.bot.answer_callback(cb_id, "載入帳單明細…")
-                    self._send_loading(
-                        chat_id,
-                        f"⏳ 正在從 Notion 載入「{item.get('bank') or '信用卡'} {item.get('period') or ''}」明細與對帳建議…",
-                        edit_message_id=message_id,
-                    )
-                    self.show_statement_overview(
-                        chat_id,
-                        statement_id=existing_sid,
-                        edit_message_id=message_id,
-                        gmail_key=gk,
-                        source_id=str(item.get("source_id") or ""),
-                        message_id_gmail=str(item.get("message_id") or ""),
-                        force_refresh=True,
-                    )
-                    return
-
             self.bot.answer_callback(cb_id, "開始解密並對帳…")
             label = str(item.get("label") or item.get("bank") or "信用卡")
             period = str(item.get("period") or "")
@@ -1445,7 +1743,7 @@ class CreditCardTelegramFlow:
                 self._render_or_send(
                     chat_id,
                     f"❌ 對帳過程發生錯誤：{exc}",
-                    reply_markup={"inline_keyboard": [[{"text": "⬅️ 回帳單清單", "callback_data": "cc:menu:50"}]]},
+                    reply_markup={"inline_keyboard": [[{"text": "⬅️ 回帳單清單", "callback_data": f"cc:menu:{self._last_recent_days}"}]]},
                     edit_message_id=message_id,
                 )
                 return
@@ -1459,7 +1757,7 @@ class CreditCardTelegramFlow:
                     sk = self._register_statement(first_sid, gmail_key=gk)
                     btns.append([{"text": "📋 檢視既有帳單明細", "callback_data": f"cc:o:{sk}"}])
                 btns.append([{"text": "⚠️ 強制重新匯入對帳", "callback_data": f"cc:rf:{gk}"}])
-                btns.append([{"text": "⬅️ 回帳單清單", "callback_data": "cc:menu:50"}])
+                btns.append([{"text": "⬅️ 回帳單清單", "callback_data": f"cc:menu:{self._last_recent_days}"}])
                 self._render_or_send(
                     chat_id,
                     str(res.get("message") or "⚠️ Notion 已有同期帳單紀錄。"),
@@ -1472,19 +1770,21 @@ class CreditCardTelegramFlow:
                 self._render_or_send(
                     chat_id,
                     f"❌ 對帳失敗：{res.get('message') or '未知錯誤'}",
-                    reply_markup={"inline_keyboard": [[{"text": "⬅️ 回帳單清單", "callback_data": "cc:menu:50"}]]},
+                    reply_markup={"inline_keyboard": [[{"text": "⬅️ 回帳單清單", "callback_data": f"cc:menu:{self._last_recent_days}"}]]},
                     edit_message_id=message_id,
                 )
                 return
 
             sid = str(res.get("statement_id") or "")
-            item["run"] = {
+            new_run = {
                 "statement_id": sid,
+                "status": "ok",
                 "lines_total": res.get("lines_total", 0),
                 "matched": res.get("matched", 0),
                 "ambiguous": res.get("ambiguous", 0),
                 "unmatched": res.get("unmatched", 0),
             }
+            self._sync_recent_item_run(message_id=str(item.get("message_id") or ""), statement_id=sid, run=new_run)
             self.show_statement_overview(
                 chat_id,
                 statement_id=sid,
@@ -1520,6 +1820,7 @@ class CreditCardTelegramFlow:
                 runner = self._runner_factory()
                 details = runner.rerun_reconcile(statement_id=sid, sync_ledger=True)
                 self._details[sid] = details
+                self._sync_recent_item_run(statement_id=sid, counts=details.get("counts"))
             except Exception as exc:
                 logger.exception("Rerun reconcile failed")
                 self._render_or_send(chat_id, f"❌ 重新配對失敗：{exc}", edit_message_id=message_id)
