@@ -79,7 +79,9 @@ from app.services.statement_image_handler import (
     notion_create_cc_statement_lines,
 )
 from app.services.webhook_sender import send_multiple_webhooks, send_to_webhook
+from app.shared.category_resolver import resolve_category_autocorrect
 from app.shared.credit_card_config import get_bank_config
+from app.shared.necessity_resolver import is_allowed_necessity
 
 logger = logging.getLogger(__name__)
 
@@ -843,7 +845,8 @@ class StatementPdfRunner:
             meta = by_idx.get(i) or {}
             merged = dict(it)
             merged["item"] = str(meta.get("品項") or it.get("description") or "").strip()[:60]
-            merged["category"] = str(meta.get("分類") or "家庭/雜項").strip()
+            raw_cat = str(meta.get("分類") or "家庭/雜項").strip()
+            merged["category"] = resolve_category_autocorrect(raw_cat, fallback="家庭/雜項", context_text=merged["item"])
             merged["necessity"] = str(meta.get("必要性") or "必要日常支出").strip()
             out.append(merged)
         return out
@@ -870,7 +873,7 @@ class StatementPdfRunner:
       "品項": "簡潔交易說明（含受款銀行或用途）",
       "方向": "out（支出/轉出/扣款）或 in（收入/利息/轉入）",
       "金額": 正數台幣金額,
-      "分類": "只能從允許分類選（轉帳選 系統/轉帳、繳卡費選 系統/繳卡費、提款選 系統/提款、利息可選 個人/其他）",
+      "分類": "只能從允許分類選（轉帳選 系統/轉帳、繳卡費選 系統/繳卡費、提款選 系統/提款、利息可選 收入/其他）",
       "必要性": "支出選必要度，轉帳/收入/繳卡費填 N/A",
       "明細說明": "原始備註/帳號末碼/行庫代碼"
     }}
@@ -1711,7 +1714,7 @@ class StatementPdfRunner:
             prefix = statement_id.split("-", 1)[0]
             cfg_guess = get_bank_config(prefix)
             if cfg_guess:
-                bank = cfg_guess.bank_name
+                bank = _normalize_bank_name(cfg_guess.bank_key)
         cfg = get_bank_config(bank) if bank else None
         bank_methods = list(cfg.payment_methods_default) if cfg else []
 
@@ -1807,7 +1810,7 @@ class StatementPdfRunner:
             item_out["suggested_tx_type"] = "支出"
             if ln["twd_amount"] < 0 and _is_cashback_or_rebate_desc(ln["description"]):
                 item_out["suggested_tx_type"] = "收入"
-                item_out["suggested_category"] = "個人/其他"
+                item_out["suggested_category"] = "收入/回饋金"
                 item_out["suggested_necessity"] = "N/A"
             if not item_out["payment_method"] and bank_methods:
                 item_out["payment_method"] = bank_methods[0]
@@ -1846,6 +1849,12 @@ class StatementPdfRunner:
                     item_out["suggested_category"] = cand.get("category") or item_out["suggested_category"]
                     item_out["suggested_necessity"] = cand.get("necessity") or item_out["suggested_necessity"]
 
+            cat_fallback = "收入/回饋金" if item_out["suggested_tx_type"] == "收入" else "家庭/雜項"
+            item_out["suggested_category"] = resolve_category_autocorrect(
+                str(item_out.get("suggested_category") or cat_fallback),
+                fallback=cat_fallback,
+                context_text=str(item_out.get("suggested_item") or ln["description"]),
+            )
             enriched_lines.append(item_out)
 
         # Sort so actionable items (proposed, unmatched) appear cleanly by date
@@ -2023,7 +2032,7 @@ class StatementPdfRunner:
         if not eff_bank and "-" in statement_id:
             cfg_guess = get_bank_config(statement_id.split("-", 1)[0])
             if cfg_guess:
-                eff_bank = cfg_guess.bank_name
+                eff_bank = _normalize_bank_name(cfg_guess.bank_key)
         eff_bank_norm = _normalize_bank_name(eff_bank) if eff_bank else ""
         cfg = get_bank_config(eff_bank_norm) if eff_bank_norm else None
 
@@ -2252,10 +2261,20 @@ class StatementPdfRunner:
             orig_amt = abs(twd) if eff_tx_type == "收入" else twd
             fx_rate = 1.0
 
-        eff_necessity = "N/A" if eff_tx_type in ("收入", "轉帳", "提款") else (necessity or "必要日常支出")
+        eff_necessity = (
+            "N/A"
+            if eff_tx_type in ("收入", "轉帳", "提款")
+            else (necessity if is_allowed_necessity(necessity) else "必要日常支出")
+        )
         eff_item = (item or "").strip() or parsed["description"][:40]
         eff_detail = (detail or "").strip() or f"帳單核對轉記帳：{parsed['description'][:80]}"
         eff_pay = (payment_method or "").strip() or parsed.get("payment_method") or "N/A"
+        raw_cat = (category or "").strip()
+        if raw_cat == "個人/其他":
+            raw_cat = "收入/回饋金" if (eff_tx_type == "收入" and _is_cashback_or_rebate_desc(parsed["description"])) else (
+                "收入/其他" if eff_tx_type == "收入" else "家庭/雜項"
+            )
+        eff_cat = raw_cat or ("收入/回饋金" if eff_tx_type == "收入" else "家庭/雜項")
 
         payload = {
             "entries": [
@@ -2266,7 +2285,7 @@ class StatementPdfRunner:
                     "原幣金額": orig_amt,
                     "匯率": fx_rate,
                     "付款方式": eff_pay,
-                    "分類": (category or "").strip() or "家庭/雜項",
+                    "分類": eff_cat,
                     "必要性": eff_necessity,
                     "專案": (project or "").strip() or "日常",
                     "交易類型": eff_tx_type,
@@ -2448,7 +2467,7 @@ class StatementPdfRunner:
             prefix = statement_id.split("-", 1)[0]
             cfg_guess = get_bank_config(prefix)
             if cfg_guess:
-                eff_bank = cfg_guess.bank_name
+                eff_bank = _normalize_bank_name(cfg_guess.bank_key)
 
         if not eff_bank or not eff_period:
             for nr in list_existing_notion_statements():

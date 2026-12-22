@@ -1486,20 +1486,22 @@ class GmailExpenseScanner:
                     pass
         return {"status": "ok", "message": f"🗑️ 已忽略：{cand['item']}（{cand['date']}）"}
 
-    def suggest_candidate_fields(
+    def suggest_fields_for_context(
         self,
-        candidate_id: int,
         *,
         item_text: str,
+        date_str: str = "",
+        currency: str = "TWD",
+        original_amount: float = 0.0,
         current_payment: str | None = None,
+        raw_item: str = "",
+        raw_detail: str = "",
+        raw_subject: str = "",
+        fallback_category: str = "家庭/雜項",
         projects: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Use Gemini to infer category, necessity, project, tx_type, and optional payment from user-edited item text."""
-        cand = self.get_candidate(candidate_id)
-        if not cand:
-            return {"status": "error", "message": f"找不到候選紀錄 #{candidate_id}"}
-
-        cleaned_input = (item_text or "").strip() or str(cand.get("item") or "").strip()
+        """Use Gemini to infer category, necessity, project, tx_type, and optional payment for an edited item."""
+        cleaned_input = (item_text or "").strip() or (raw_item or "").strip()
         if not cleaned_input:
             return {"status": "error", "message": "請先輸入品項內容"}
 
@@ -1544,7 +1546,7 @@ class GmailExpenseScanner:
             pass
 
         examples_block = "\n".join(recent_examples) if recent_examples else "（無近期歷史紀錄）"
-        sys_prompt = f"""你是個人記帳分類助手。使用者正在核對一筆來自 Gmail／發票的待補記項目，並輸入了「實際品項或說明」（例如把銀行轉帳改成實際購買的商品，或補充用途／對象／專案）。
+        sys_prompt = f"""你是個人記帳分類助手。使用者正在核對一筆來自 Gmail／發票／信用卡帳單的待補記項目，並輸入了「實際品項或說明」（例如把銀行轉帳或帳單英文商店改成實際購買的商品，或補充用途／對象／專案）。
 請根據使用者輸入的文字、原始交易脈絡，以及使用者近期真實記帳習慣，精準推測最適合的欄位，回傳單一 JSON（無 markdown 圍欄）：
 {{
   "item": "精簡乾淨的品項名稱（若使用者文字中包含付款方式或專案詞，可整理成乾淨品項；否則保留原品項）",
@@ -1569,14 +1571,14 @@ class GmailExpenseScanner:
 {examples_block}
 """
 
-        pay_now = (current_payment or "").strip() or str(cand.get("payment_method") or "N/A")
+        pay_now = (current_payment or "").strip() or "N/A"
         user_text = (
             f"使用者輸入的品項／說明：{cleaned_input}\n"
-            f"交易日期：{cand.get('date') or ''}\n"
-            f"金額：{cand.get('currency') or 'TWD'} {cand.get('original_amount')}\n"
+            f"交易日期：{date_str or ''}\n"
+            f"金額：{currency or 'TWD'} {original_amount}\n"
             f"目前付款方式：{pay_now}\n"
-            f"原始掃描品項：{cand.get('item') or ''}\n"
-            f"原始明細／主旨：{cand.get('detail') or ''} ｜ {cand.get('subject') or ''}"
+            f"原始掃描品項：{raw_item or ''}\n"
+            f"原始明細／主旨：{raw_detail or ''} ｜ {raw_subject or ''}"
         )
 
         raw = self._call_gemini_json(sys_prompt=sys_prompt, user_text=user_text)
@@ -1589,9 +1591,9 @@ class GmailExpenseScanner:
             suggested_cat = raw_cat
         elif raw_cat:
             resolved_cat = resolve_category_input(raw_cat, original_category=None)
-            suggested_cat = resolved_cat if resolved_cat in allowed_cats else (str(cand.get("category") or "家庭/雜項"))
+            suggested_cat = resolved_cat if resolved_cat in allowed_cats else (fallback_category or "家庭/雜項")
         else:
-            suggested_cat = str(cand.get("category") or "家庭/雜項")
+            suggested_cat = fallback_category or "家庭/雜項"
 
         if suggested_cat == "系統/提款":
             suggested_tx_type = "提款"
@@ -1639,6 +1641,32 @@ class GmailExpenseScanner:
                 "reason": reason,
             },
         }
+
+    def suggest_candidate_fields(
+        self,
+        candidate_id: int,
+        *,
+        item_text: str,
+        current_payment: str | None = None,
+        projects: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Use Gemini to infer category, necessity, project, tx_type, and optional payment from user-edited item text."""
+        cand = self.get_candidate(candidate_id)
+        if not cand:
+            return {"status": "error", "message": f"找不到候選紀錄 #{candidate_id}"}
+
+        return self.suggest_fields_for_context(
+            item_text=item_text,
+            date_str=str(cand.get("date") or ""),
+            currency=str(cand.get("currency") or "TWD"),
+            original_amount=float(cand.get("original_amount") or 0.0),
+            current_payment=(current_payment or "").strip() or str(cand.get("payment_method") or "N/A"),
+            raw_item=str(cand.get("item") or ""),
+            raw_detail=str(cand.get("detail") or ""),
+            raw_subject=str(cand.get("subject") or ""),
+            fallback_category=str(cand.get("category") or "家庭/雜項"),
+            projects=projects,
+        )
 
 
 def format_candidate_message(cand: dict[str, Any]) -> str:

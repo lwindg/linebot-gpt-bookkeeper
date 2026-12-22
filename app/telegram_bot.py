@@ -32,6 +32,7 @@ from app.services.local_ledger import LocalLedger
 from app.services.lock_service import LockService
 from app.services.project_options import get_project_options
 from app.services.report_renderer import format_telegram_summary, render_report_png
+from app.services.telegram_cc_flow import CreditCardTelegramFlow, is_cc_trigger_text
 from app.shared.project_resolver import sort_projects_for_display
 
 logging.basicConfig(
@@ -77,6 +78,7 @@ class TelegramBookkeeperBot:
         self.offset = 0
         self._cb_projects: dict[str, str] = {}
         self._cb_seq = 0
+        self.cc_flow = CreditCardTelegramFlow(self)
 
     def _register_cb_project(self, project: str) -> str:
         for k, v in self._cb_projects.items():
@@ -101,11 +103,40 @@ class TelegramBookkeeperBot:
         except Exception:
             pass
 
-    def send_message(self, chat_id: int | str, text: str, *, reply_markup: dict | None = None) -> None:
+    def send_message(self, chat_id: int | str, text: str, *, reply_markup: dict | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
         if reply_markup:
             payload["reply_markup"] = reply_markup
-        self._call("sendMessage", payload, timeout=15)
+        return self._call("sendMessage", payload, timeout=15)
+
+    def edit_message_text(
+        self,
+        chat_id: int | str,
+        message_id: int,
+        text: str,
+        *,
+        reply_markup: dict | None = None,
+    ) -> bool:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        try:
+            resp = requests.post(f"{self.api_base}/editMessageText", json=payload, timeout=15)
+            data = resp.json() if resp.content else {}
+            if data.get("ok"):
+                return True
+            desc = str(data.get("description") or "").lower()
+            if "message is not modified" in desc:
+                return True
+            logger.warning("editMessageText failed: %s", data)
+            return False
+        except Exception as exc:
+            logger.warning("editMessageText error: %s", exc)
+            return False
 
     def send_photo(self, chat_id: int | str, photo_path: Path, caption: str) -> None:
         safe_caption = caption if len(caption) <= 1000 else caption[:997] + "…"
@@ -142,6 +173,7 @@ class TelegramBookkeeperBot:
             "• 直接打字或**按住麥克風語音**就能記帳、切專案、改上一筆\n"
             "• 直接傳**收據照片**也能自動辨識入帳\n"
             "• 快捷指令：\n"
+            "  /cc [天數|歷史] — 選信用卡帳單對帳＆記帳\n"
             "  /projects — 一鍵切換登山／旅遊專案\n"
             "  /advances — 查看未結清代墊 ＆ 一鍵結清\n"
             "  /scan [天數] — 掃描 Gmail 檢查漏記帳目\n"
@@ -357,6 +389,19 @@ class TelegramBookkeeperBot:
         chat_id = (msg.get("chat") or {}).get("id")
         data = str(cb.get("data") or "")
 
+        if data.startswith("cc:"):
+            if chat_id:
+                self.cc_flow.handle_callback(
+                    cb_id=cb_id,
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    message_id=msg.get("message_id"),
+                    data=data,
+                )
+            else:
+                self.answer_callback(cb_id)
+            return
+
         if data == "undo_last":
             res = self.bk._exec_undo(user_id=user_id, transcript="", used_model="direct", dry_run=False)
             self.answer_callback(cb_id, "已撤銷" if res.status == "ok" else "無法撤銷")
@@ -512,8 +557,20 @@ class TelegramBookkeeperBot:
             return
 
         lower = text.lower()
+        if lower.startswith("/"):
+            if lower == "/cancel":
+                if self.cc_flow.has_active_edit(user_id):
+                    self.cc_flow.clear_edit_state(user_id)
+                    self.send_message(chat_id, "已取消編輯。")
+                    return
+            else:
+                self.cc_flow.clear_edit_state(user_id)
+
         if lower in ("/start", "/help"):
             self.send_message(chat_id, self._help_text(user_id))
+            return
+        if lower == "/cc" or lower.startswith("/cc "):
+            self.cc_flow.handle_command(chat_id, user_id, text)
             return
         if lower == "/projects":
             self._send_projects_menu(chat_id, user_id)
@@ -567,6 +624,12 @@ class TelegramBookkeeperBot:
             self._send_instant_report(chat_id, mode="monthly", month=ym, scope="club")
             return
 
+        if self.cc_flow.handle_text_input(chat_id, user_id, text):
+            return
+        if is_cc_trigger_text(text):
+            self.cc_flow.send_recent_menu(chat_id)
+            return
+
         # Natural language text -> Gemini Flash fast bookkeeper
         self.send_chat_action(chat_id, "typing")
         try:
@@ -576,8 +639,28 @@ class TelegramBookkeeperBot:
             logger.exception("Text handling failed")
             self.send_message(chat_id, f"❌ 處理失敗：{exc}")
 
+    def _register_bot_commands(self) -> None:
+        commands = [
+            {"command": "cc", "description": "選信用卡帳單對帳＆記帳"},
+            {"command": "scan", "description": "掃描 Gmail 檢查漏記帳目"},
+            {"command": "advances", "description": "查看未結清代墊＆一鍵結清"},
+            {"command": "projects", "description": "一鍵切換登山／旅遊專案"},
+            {"command": "week", "description": "近 7 日個人報表圖"},
+            {"command": "month", "description": "月度個人報表圖"},
+            {"command": "club", "description": "合庫-社團收支摘要"},
+            {"command": "status", "description": "查看目前鎖定狀態"},
+            {"command": "unlock", "description": "解除所有鎖定"},
+            {"command": "undo", "description": "撤銷上一筆記帳"},
+            {"command": "help", "description": "查看指令說明"},
+        ]
+        try:
+            self._call("setMyCommands", {"commands": commands}, timeout=10)
+        except Exception as exc:
+            logger.warning("setMyCommands failed (non-fatal): %s", exc)
+
     def run_forever(self) -> None:
         logger.info("Starting TelegramBookkeeperBot (model=%s, allowed=%s)", self.bk.model, sorted(self.allowed_users))
+        self._register_bot_commands()
         while self.running:
             try:
                 data = self._call(

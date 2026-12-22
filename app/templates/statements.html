@@ -823,7 +823,7 @@
         if (Array.isArray(res.projects) && res.projects.length) PROJECTS = res.projects;
       } catch (e) {
         ACCOUNTS = ['現金', 'Line Pay', '台新狗卡', '富邦 Costco', '大戶信用卡', 'FlyGo 信用卡', '華南紅', '聯邦綠卡', '星展永續卡', '合庫'];
-        CATEGORIES = ['家庭/雜項', '飲食/外食', '交通/大眾運輸', '購物/日用品', '個人/其他'];
+        CATEGORIES = ['家庭/雜項', '家庭/餐飲', '交通/車資', '家庭/用品', '收入/回饋金', '收入/其他'];
       }
     }
 
@@ -1465,7 +1465,7 @@
         const payOpts = ['N/A', ...ACCOUNTS.filter(a => a !== 'N/A')];
         if (curPay && !payOpts.includes(curPay)) payOpts.push(curPay);
         const curCat = draft.cat || ln.suggested_category || '家庭/雜項';
-        const catOpts = CATEGORIES.length ? [...CATEGORIES] : ['家庭/雜項', '飲食/外食', '個人/其他'];
+        const catOpts = CATEGORIES.length ? [...CATEGORIES] : ['家庭/雜項', '家庭/餐飲', '收入/回饋金', '收入/其他'];
         if (curCat && !catOpts.includes(curCat)) catOpts.unshift(curCat);
         const curTx = draft.tx || ln.suggested_tx_type || '支出';
         const curNec = draft.nec || ln.suggested_necessity || '必要日常支出';
