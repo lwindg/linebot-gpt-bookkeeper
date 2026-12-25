@@ -15,14 +15,14 @@ from zoneinfo import ZoneInfo
 import yaml
 
 from app.services.local_ledger import REPORTING_CONFIG_PATH, load_reporting_config
+from app.shared.private_config import CREDENTIALS_HOME, private_path, readable_path
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-AUTOMATION_RULES_PATH = _REPO_ROOT / "app" / "config" / "automation_rules.yaml"
+AUTOMATION_RULES_PATH = private_path("automation_rules.yaml")
 DEFAULT_PDF_PASSWORD_PATH = Path(
     os.getenv(
         "BOOKKEEPER_PDF_PASSWORDS_PATH",
-        "/Users/example/.openclaw/credentials/bank-pdf.passwords.json",
+        str(CREDENTIALS_HOME / "credentials" / "bank-pdf.passwords.json"),
     )
 )
 
@@ -41,7 +41,7 @@ def _atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> Non
 
 
 def load_automation_config(path: Path | None = None) -> dict[str, Any]:
-    cfg_path = path or AUTOMATION_RULES_PATH
+    cfg_path = path or readable_path("automation_rules.yaml")
     if not cfg_path.exists():
         return {"version": "1.0", "recurring_rules": [], "statement_sources": []}
     data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
@@ -274,7 +274,7 @@ def save_reporting_scope_update(
     path: Path | None = None,
 ) -> dict[str, Any]:
     cfg_path = path or REPORTING_CONFIG_PATH
-    cfg = get_reporting_scopes_config(cfg_path)
+    cfg = get_reporting_scopes_config(path)
     scopes = dict(cfg.get("scopes") or {})
     if scope_id not in scopes:
         raise ValueError(f"找不到報表範圍：{scope_id}")

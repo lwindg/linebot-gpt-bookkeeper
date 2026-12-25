@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Interactive Telegram credit-card statement selection, reconciliation, and booking flow.
 
-Mirrors the `/statements` dashboard workflow on `@example_bot`:
+Mirrors the `/statements` dashboard workflow on the Telegram bot:
 - List recent Gmail credit card PDFs & historical imported statements
 - Decrypt & run `/cc` Notion reconciliation directly from Telegram
 - Review pending/unmatched lines one-by-one:

@@ -40,6 +40,7 @@ from app.services.webhook_sender import send_multiple_webhooks, send_to_webhook
 from app.shared.category_resolver import resolve_category_input
 from app.shared.necessity_resolver import is_allowed_necessity
 from app.shared.payment_resolver import _get_canonical_methods, normalize_payment_method
+from app.shared.private_config import CREDENTIALS_HOME, default_projects, prompt_hints
 from app.shared.project_resolver import resolve_best_project, sort_projects_for_display
 
 logger = logging.getLogger(__name__)
@@ -50,7 +51,7 @@ FALLBACK_GMAIL_MODEL = "gemini-2.5-flash-lite"
 
 # Ensure gws (node-based CLI) works even under launchd non-interactive PATH
 _EXTRA_PATHS = [
-    "/Users/example/.openclaw/runtime/node-v24.22.3-darwin-arm64/bin",
+    str(CREDENTIALS_HOME / "runtime" / "node-v24.22.3-darwin-arm64" / "bin"),
     "/opt/homebrew/bin",
     "/usr/local/bin",
 ]
@@ -1516,7 +1517,7 @@ class GmailExpenseScanner:
                 raw_projects.extend(list(opts.get("projects") or []))
             except Exception:
                 pass
-        raw_projects = list(dict.fromkeys(["日常", "社團", *raw_projects]))
+        raw_projects = list(dict.fromkeys([*default_projects(), *raw_projects]))
         recent_dated, undated = sort_projects_for_display(
             raw_projects,
             today=datetime.now(TAIPEI_TZ).date(),
@@ -1546,6 +1547,7 @@ class GmailExpenseScanner:
             pass
 
         examples_block = "\n".join(recent_examples) if recent_examples else "（無近期歷史紀錄）"
+        private_hints = "".join(f"；{hint}" for hint in prompt_hints("categorization"))
         sys_prompt = f"""你是個人記帳分類助手。使用者正在核對一筆來自 Gmail／發票／信用卡帳單的待補記項目，並輸入了「實際品項或說明」（例如把銀行轉帳或帳單英文商店改成實際購買的商品，或補充用途／對象／專案）。
 請根據使用者輸入的文字、原始交易脈絡，以及使用者近期真實記帳習慣，精準推測最適合的欄位，回傳單一 JSON（無 markdown 圍欄）：
 {{
@@ -1560,7 +1562,7 @@ class GmailExpenseScanner:
 
 重要判斷原則：
 1. 若使用者已把原本的「合庫轉帳 700 郵局」改成具體商品／服務（如登山裝備、團購食物、學費、房租、送禮），這代表「用轉帳方式付款的消費」，`tx_type` 必須是 `支出`、不可選 `系統/轉帳`！
-2. 參考使用者近期記帳習慣來對應相同的分類與專案（例如登山裝備常歸 `行程/裝備` + `登山行程`；送禮歸 `禮物/外部贈送` + `紀念日/送禮`；社團相關歸 `社團`）。
+2. 參考使用者近期記帳習慣來對應相同的分類與專案（例如登山裝備常歸 `行程/裝備` + `登山行程`；送禮歸 `禮物/外部贈送` + `紀念日/送禮`{private_hints}）。
 3. 不可自創不在清單內的分類或付款方式。
 
 允許分類：{"、".join(allowed_cats)}

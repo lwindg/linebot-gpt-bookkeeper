@@ -1,0 +1,13 @@
+version: "1.0"
+default_scope: personal
+scopes:
+  personal:
+    label: "個人財務"
+    exclude_accounts: ["合庫-社團", "合庫-家人"]
+    exclude_projects: ["社團"]
+  club:
+    label: "合庫-社團"
+    include_accounts: ["合庫-社團"]
+    include_projects: ["社團"]
+  all:
+    label: "全部帳戶"

@@ -34,6 +34,7 @@ from app.services.project_options import get_project_options
 from app.services.report_renderer import render_report_png
 from app.services.statement_pdf_runner import DEFAULT_TELEGRAM_CHAT_ID, StatementPdfRunner
 from app.shared.payment_resolver import _get_canonical_methods, normalize_payment_method
+from app.shared.private_config import bot_handle, default_projects
 from app.shared.project_resolver import resolve_best_project, sort_projects_for_display
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
@@ -61,6 +62,10 @@ def create_dashboard_app(
     )
     app.config["JSON_AS_ASCII"] = False
     app.register_blueprint(create_quick_api_blueprint())
+
+    @app.context_processor
+    def _private_template_values():
+        return {"bot_handle": bot_handle(), "default_projects": default_projects()}
 
     def _ledger() -> LocalLedger:
         return LocalLedger(db_path)
@@ -197,7 +202,7 @@ def create_dashboard_app(
         ledger = _ledger()
         opts = ledger.list_filter_options(scope="all")
         accounts = [m for m in _get_canonical_methods() if m != "N/A"]
-        raw_projects = list(dict.fromkeys(["日常", "社團"] + list(opts.get("projects") or [])))
+        raw_projects = list(dict.fromkeys(default_projects() + list(opts.get("projects") or [])))
         recent_dated, undated = sort_projects_for_display(
             raw_projects,
             today=datetime.now(TAIPEI_TZ).date(),
@@ -318,7 +323,7 @@ def create_dashboard_app(
         opts = ledger.list_filter_options(scope="all")
         cfg = get_reporting_scopes_config(reporting_path)
         accounts = sorted(set([m for m in _get_canonical_methods() if m != "N/A"] + list(opts.get("payments") or [])))
-        projects = sorted(set(["日常", "社團"] + list(opts.get("projects") or [])))
+        projects = sorted(set(default_projects() + list(opts.get("projects") or [])))
         return jsonify(
             {
                 "status": "ok",
@@ -670,7 +675,7 @@ def create_dashboard_app(
         try:
             scanner = GmailExpenseScanner(db_path=db_path)
             opts = scanner.ledger.list_filter_options(scope="all")
-            projects = list(dict.fromkeys(["日常", "社團"] + list(opts.get("projects") or [])))
+            projects = list(dict.fromkeys(default_projects() + list(opts.get("projects") or [])))
             res = scanner.suggest_candidate_fields(
                 candidate_id,
                 item_text=item_text,

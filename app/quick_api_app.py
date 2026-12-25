@@ -23,12 +23,13 @@ from app.services.kv_store import KVStore
 from app.services.lock_service import LockService
 from app.services.project_options import get_project_options
 from app.shared.payment_resolver import _get_canonical_methods, normalize_payment_method
+from app.shared.private_config import CREDENTIALS_HOME, telegram_user_id
 from app.shared.project_resolver import resolve_best_project, sort_projects_for_display
 
-DEFAULT_USER_ID = "1000000001"
-QUICK_TOKEN_PATH = Path("/Users/example/.openclaw/credentials/bookkeeper-quick.token")
-DEDICATED_TG_BOT_TOKEN_PATH = Path("/Users/example/.openclaw/credentials/bookkeeper-tg-bot.token")
-OPENCLAW_CONFIG_PATH = Path("/Users/example/.openclaw/openclaw.json")
+DEFAULT_USER_ID = telegram_user_id()
+QUICK_TOKEN_PATH = CREDENTIALS_HOME / "credentials" / "bookkeeper-quick.token"
+DEDICATED_TG_BOT_TOKEN_PATH = CREDENTIALS_HOME / "credentials" / "bookkeeper-tg-bot.token"
+OPENCLAW_CONFIG_PATH = CREDENTIALS_HOME / "openclaw.json"
 
 
 def load_quick_token() -> str:

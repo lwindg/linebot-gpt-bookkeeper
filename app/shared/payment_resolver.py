@@ -15,16 +15,31 @@ from pathlib import Path
 
 import yaml
 
+from app.shared.private_config import load_private_yaml
+
+
+@lru_cache(maxsize=1)
+def _load_config() -> dict | None:
+    """Load the public payment methods merged with the owner's private accounts."""
+    config_path = Path(__file__).resolve().parents[1] / "config" / "payment_methods.yaml"
+    if not config_path.exists():
+        return None
+    data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    private = load_private_yaml("payment_methods.yaml")
+
+    data["aliases"] = {**(data.get("aliases") or {}), **(private.get("aliases") or {})}
+    # Private names extend public ones (e.g. a second account at one bank), so match them first.
+    data["detection_priority"] = (private.get("detection_priority") or []) + (data.get("detection_priority") or [])
+    data["canonical_methods"] = (data.get("canonical_methods") or []) + (private.get("canonical_methods") or [])
+    return data
+
 
 @lru_cache(maxsize=1)
 def _load_payment_aliases_from_yaml() -> dict[str, str]:
     """Load payment aliases from YAML config file."""
-    config_path = Path(__file__).resolve().parents[1] / "config" / "payment_methods.yaml"
-    if not config_path.exists():
+    data = _load_config()
+    if data is None:
         return _PAYMENT_ALIASES_LEGACY
-    
-    with open(config_path, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
     
     if data and "aliases" in data:
         return {str(k).lower(): str(v) for k, v in data["aliases"].items()}
@@ -34,12 +49,9 @@ def _load_payment_aliases_from_yaml() -> dict[str, str]:
 @lru_cache(maxsize=1)
 def _load_detection_priority_from_yaml() -> tuple[tuple[str, str], ...]:
     """Load detection priority from YAML config file."""
-    config_path = Path(__file__).resolve().parents[1] / "config" / "payment_methods.yaml"
-    if not config_path.exists():
+    data = _load_config()
+    if data is None:
         return _DETECT_ALIASES_LEGACY
-    
-    with open(config_path, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
     
     if data and "detection_priority" in data:
         return tuple((item["alias"], item["canonical"]) for item in data["detection_priority"])
@@ -101,12 +113,9 @@ _PAYMENT_ALIASES_LEGACY: dict[str, str] = {
 @lru_cache(maxsize=1)
 def _get_canonical_methods() -> list[str]:
     """Get list of canonical payment methods."""
-    config_path = Path(__file__).resolve().parents[1] / "config" / "payment_methods.yaml"
-    if not config_path.exists():
+    data = _load_config()
+    if data is None:
         return list(set(_PAYMENT_ALIASES_LEGACY.values()))
-    
-    with open(config_path, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
     
     return data.get("canonical_methods", [])
 

@@ -95,4 +95,4 @@
 
 ## Recent Changes
 - 005-cashflow-intents: Added Python 3.11+ + Flask, OpenAI SDK, LINE Messaging API SDK
-- 2026-12-06: Added local SQLite analytics dashboard, dedicated Telegram bot, Gmail missing-expense scanner, configurable recurring rules, local PDF statement `/cc` runner, and cloud invoice CSV importer. **Start here for fast onboarding**: [docs/ARCHITECTURE_HANDOFF.md](docs/ARCHITECTURE_HANDOFF.md)
+- 2026-12-06: Added local SQLite analytics dashboard, dedicated Telegram bot, Gmail missing-expense scanner, configurable recurring rules, local PDF statement `/cc` runner, and cloud invoice CSV importer. Architecture handoff notes live in the private config repository; see [docs/PRIVATE_CONFIG.md](docs/PRIVATE_CONFIG.md)

@@ -1,0 +1,103 @@
+# Example. Copy to the private config directory without ".example" and edit there.
+# See docs/PRIVATE_CONFIG.md.
+
+version: '1.0'
+recurring_rules:
+- id: example-transfer
+  name: 範例：每月轉帳
+  enabled: false
+  mode: self_transfer
+  source_account: 合庫
+  target_account: 台新 Richart
+  match_keywords:
+  - '812'
+  - '1234'
+  expected_day: 1
+  expected_amount: 10000
+  grace_days: 2
+  remind_if_missing: false
+  category: 系統/轉帳
+  necessity: N/A
+  project: 日常
+  note: ''
+statement_sources:
+- id: taishin_cc
+  bank: 台新
+  kind: credit_card
+  label: 台新銀行信用卡
+  account_hint: 台新狗卡
+  query: from:taishinbank.com.tw has:attachment subject:台新信用卡電子帳單
+  filename_pattern: TSB_Creditcard
+  enabled: true
+- id: sinopac_cc
+  bank: 永豐
+  kind: credit_card
+  label: 永豐銀行信用卡
+  account_hint: 大戶信用卡
+  query: from:banksinopac.com.tw has:attachment subject:永豐銀行信用卡 subject:電子帳單
+  filename_pattern: 信用卡帳單
+  enabled: true
+- id: fubon_cc
+  bank: 富邦
+  kind: credit_card
+  label: 台北富邦信用卡
+  account_hint: 富邦 Costco
+  query: from:taipeifubon.com.tw has:attachment subject:信用卡帳單
+  filename_pattern: 信用卡帳單
+  enabled: true
+- id: huanan_cc
+  bank: 華南
+  kind: credit_card
+  label: 華南銀行信用卡
+  account_hint: 華南紅
+  query: from:hncb.com.tw has:attachment subject:信用卡電子帳單
+  filename_pattern: CREDIT
+  enabled: true
+- id: union_cc
+  bank: 聯邦
+  kind: credit_card
+  label: 聯邦銀行信用卡
+  account_hint: 聯邦綠卡
+  query: from:ubot.com.tw has:attachment subject:信用卡電子帳單
+  filename_pattern: UBOT_Estatement
+  enabled: true
+- id: dbs_cc
+  bank: 星展
+  kind: credit_card
+  label: 星展銀行信用卡
+  account_hint: 星展永續卡
+  query: from:dbs.com has:attachment subject:信用卡電子對帳單
+  filename_pattern: CBGCC
+  enabled: true
+- id: coop_bank
+  bank: 合庫
+  kind: bank_statement
+  label: 合作金庫綜合對帳單
+  account_hint: 合庫
+  query: from:tcb-bank.com.tw has:attachment subject:電子綜合對帳單
+  filename_pattern: 綜合對帳單
+  enabled: true
+- id: taishin_bank
+  bank: 台新網銀
+  kind: bank_statement
+  label: 台新銀行綜合對帳單
+  account_hint: 台新 Richart
+  query: from:taishinbank.com.tw has:attachment subject:台新銀行綜合對帳單
+  filename_pattern: 對帳單
+  enabled: true
+- id: sinopac_bank
+  bank: 永豐網銀
+  kind: bank_statement
+  label: 永豐銀行綜合對帳單
+  account_hint: 大戶網銀
+  query: from:banksinopac.com.tw has:attachment subject:電子綜合對帳單
+  filename_pattern: 綜合對帳單
+  enabled: true
+- id: taishin_sec
+  bank: 台新證券
+  kind: securities
+  label: 台新證券月對帳單（待辦）
+  account_hint: ''
+  query: from:tssco.com.tw has:attachment subject:電子月對帳單
+  filename_pattern: 對帳單
+  enabled: false

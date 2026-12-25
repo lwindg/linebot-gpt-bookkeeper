@@ -1,0 +1,11 @@
+# Example. Copy to the private config directory without ".example" and edit there.
+# See docs/PRIVATE_CONFIG.md.
+
+version: "1.0"
+default_scope: personal
+
+scopes:
+  personal:
+    label: "個人財務"
+  all:
+    label: "全部帳戶"

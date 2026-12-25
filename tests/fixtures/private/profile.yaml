@@ -1,0 +1,9 @@
+owner_name: "測試者"
+telegram: {user_id: "1000000001", bot_handle: "@test_bot"}
+default_projects: ["社團"]
+report_commands:
+  - {command: club, scope: club, description: "社團收支摘要"}
+prompt_hints:
+  payment_aliases: ["合庫-社團：社團帳戶"]
+  report_examples: ["社團這個月花多少"]
+  categorization: ["社團相關歸 `社團`"]

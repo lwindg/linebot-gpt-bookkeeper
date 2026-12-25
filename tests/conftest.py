@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
+
+# Set before any app import, so tests never read the owner's real settings.
+os.environ["BOOKKEEPER_PRIVATE_DIR"] = str(Path(__file__).parent / "fixtures" / "private")
 
 
 def _top_level_tests_group(path: Path) -> str | None:

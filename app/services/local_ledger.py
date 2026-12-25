@@ -17,6 +17,7 @@ import yaml
 
 from app.config import NOTION_DATABASE_ID, NOTION_TOKEN
 from app.gpt.types import BookkeepingEntry
+from app.shared.private_config import private_path, readable_path
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,7 @@ ADVANCE_EXCLUDED_STATUSES = ("代墊", "已收款")
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = _REPO_ROOT / "data" / "ledger.db"
-REPORTING_CONFIG_PATH = _REPO_ROOT / "app" / "config" / "reporting.yaml"
+REPORTING_CONFIG_PATH = private_path("reporting.yaml")
 
 _FALLBACK_REPORTING_CONFIG: dict[str, Any] = {
     "default_scope": "personal",
@@ -45,10 +46,11 @@ _FALLBACK_REPORTING_CONFIG: dict[str, Any] = {
 
 
 def load_reporting_config() -> dict[str, Any]:
-    if not REPORTING_CONFIG_PATH.exists():
+    path = readable_path("reporting.yaml")
+    if not path.exists():
         return _FALLBACK_REPORTING_CONFIG
     try:
-        with REPORTING_CONFIG_PATH.open("r", encoding="utf-8") as fh:
+        with path.open("r", encoding="utf-8") as fh:
             data = yaml.safe_load(fh) or {}
         if isinstance(data, dict) and isinstance(data.get("scopes"), dict):
             return data

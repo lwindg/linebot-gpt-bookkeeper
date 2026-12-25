@@ -15,9 +15,10 @@ from app.services.gmail_scanner import (
     format_candidate_message,
     format_missing_recurring_alert,
 )
+from app.shared.private_config import CREDENTIALS_HOME, telegram_user_id
 
-DEFAULT_CHAT_ID = "1000000001"
-DEDICATED_TG_BOT_TOKEN_PATH = Path("/Users/example/.openclaw/credentials/bookkeeper-tg-bot.token")
+DEFAULT_CHAT_ID = telegram_user_id()
+DEDICATED_TG_BOT_TOKEN_PATH = CREDENTIALS_HOME / "credentials" / "bookkeeper-tg-bot.token"
 
 
 def _load_bot_token() -> str:
@@ -67,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-messages", type=int, default=35)
     ap.add_argument("--dry-run", action="store_true", help="Do not persist seen/candidates or notify Telegram")
     ap.add_argument("--rescan-seen", action="store_true", help="Re-evaluate already seen message IDs")
-    ap.add_argument("--notify-telegram", action="store_true", help="Push newly found candidates to @example_bot")
+    ap.add_argument("--notify-telegram", action="store_true", help="Push newly found candidates to the Telegram bot")
     ap.add_argument("--skip-recurring-check", action="store_true", help="Skip monthly recurring transfer check")
     ap.add_argument("--chat-id", default=os.getenv("TELEGRAM_CHAT_ID", DEFAULT_CHAT_ID))
     ap.add_argument("--source", default="", help="Trigger source label (e.g. schedule, cli)")

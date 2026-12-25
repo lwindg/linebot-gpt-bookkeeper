@@ -82,14 +82,15 @@ from app.services.webhook_sender import send_multiple_webhooks, send_to_webhook
 from app.shared.category_resolver import resolve_category_autocorrect
 from app.shared.credit_card_config import get_bank_config
 from app.shared.necessity_resolver import is_allowed_necessity
+from app.shared.private_config import CREDENTIALS_HOME, telegram_user_id
 
 logger = logging.getLogger(__name__)
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 DEFAULT_STATEMENT_MODEL = "gemini-3.8-flash"
 FALLBACK_STATEMENT_MODEL = "gemini-2.5-flash"
-DEFAULT_TELEGRAM_CHAT_ID = "1000000001"
-DEDICATED_TG_BOT_TOKEN_PATH = Path("/Users/example/.openclaw/credentials/bookkeeper-tg-bot.token")
+DEFAULT_TELEGRAM_CHAT_ID = telegram_user_id()
+DEDICATED_TG_BOT_TOKEN_PATH = CREDENTIALS_HOME / "credentials" / "bookkeeper-tg-bot.token"
 
 
 def find_pdf_attachments(payload: dict[str, Any] | None) -> list[dict[str, Any]]:

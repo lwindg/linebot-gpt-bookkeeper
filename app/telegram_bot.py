@@ -33,6 +33,7 @@ from app.services.lock_service import LockService
 from app.services.project_options import get_project_options
 from app.services.report_renderer import format_telegram_summary, render_report_png
 from app.services.telegram_cc_flow import CreditCardTelegramFlow, is_cc_trigger_text
+from app.shared.private_config import CREDENTIALS_HOME, report_commands, telegram_user_id
 from app.shared.project_resolver import sort_projects_for_display
 
 logging.basicConfig(
@@ -43,8 +44,8 @@ logger = logging.getLogger("tg_bk_bot")
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-BOT_TOKEN_PATH = Path("/Users/example/.openclaw/credentials/bookkeeper-tg-bot.token")
-DEFAULT_ALLOWED_USERS = {"1000000001"}
+BOT_TOKEN_PATH = CREDENTIALS_HOME / "credentials" / "bookkeeper-tg-bot.token"
+DEFAULT_ALLOWED_USERS = {uid for uid in (telegram_user_id(),) if uid}
 
 
 def load_bot_token() -> str:
@@ -168,6 +169,7 @@ class TelegramBookkeeperBot:
         locks = _lock_snapshot(LockService(user_id))
         active = [f"{k}:{v}" for k, v in locks.items() if v and k != "reconcile"]
         lock_line = "、".join(active) if active else "無（預設日常）"
+        extra_reports = "".join(f"  /{c['command']} — {c['description']}\n" for c in report_commands())
         return (
             "📒 輕量快速記帳小幫手（Gemini Flash 直連）\n\n"
             "• 直接打字或**按住麥克風語音**就能記帳、切專案、改上一筆\n"
@@ -182,7 +184,7 @@ class TelegramBookkeeperBot:
             "  /undo — 撤銷上一筆記帳\n"
             "  /week — 近 7 日個人報表圖\n"
             "  /month [YYYY-MM] — 月度個人報表圖\n"
-            "  /club — 合庫-社團收支摘要\n\n"
+            f"{extra_reports}\n"
             f"📌 目前鎖定：{lock_line}"
         )
 
@@ -618,11 +620,12 @@ class TelegramBookkeeperBot:
             ym = parts[1].strip() if len(parts) > 1 else None
             self._send_instant_report(chat_id, mode="monthly", month=ym, scope="personal")
             return
-        if lower.startswith("/club"):
-            parts = text.split()
-            ym = parts[1].strip() if len(parts) > 1 else None
-            self._send_instant_report(chat_id, mode="monthly", month=ym, scope="club")
-            return
+        for cmd in report_commands():
+            if lower.startswith(f"/{cmd['command']}"):
+                parts = text.split()
+                ym = parts[1].strip() if len(parts) > 1 else None
+                self._send_instant_report(chat_id, mode="monthly", month=ym, scope=cmd["scope"])
+                return
 
         if self.cc_flow.handle_text_input(chat_id, user_id, text):
             return
@@ -647,7 +650,7 @@ class TelegramBookkeeperBot:
             {"command": "projects", "description": "一鍵切換登山／旅遊專案"},
             {"command": "week", "description": "近 7 日個人報表圖"},
             {"command": "month", "description": "月度個人報表圖"},
-            {"command": "club", "description": "合庫-社團收支摘要"},
+            *({"command": c["command"], "description": c["description"]} for c in report_commands()),
             {"command": "status", "description": "查看目前鎖定狀態"},
             {"command": "unlock", "description": "解除所有鎖定"},
             {"command": "undo", "description": "撤銷上一筆記帳"},

@@ -36,7 +36,7 @@ from app.gpt.types import BookkeepingEntry
 from app.processor import process_with_parser
 from app.services import audio_guard
 from app.services.kv_store import KVStore
-from app.services.local_ledger import LocalLedger, delete_by_transaction_ids_if_exists
+from app.services.local_ledger import LocalLedger, list_reporting_scopes, delete_by_transaction_ids_if_exists
 from app.services.lock_service import LockService
 from app.services.notion_service import NotionService
 from app.services.project_options import get_project_options
@@ -45,13 +45,14 @@ from app.services.webhook_sender import send_multiple_webhooks, send_to_webhook
 from app.shared.category_resolver import resolve_category_input
 from app.shared.necessity_resolver import is_allowed_necessity, normalize_necessity
 from app.shared.payment_resolver import _get_canonical_methods, normalize_payment_method
+from app.shared.private_config import CREDENTIALS_HOME, owner_name, prompt_hints
 from app.shared.project_resolver import resolve_best_project, sort_projects_for_display
 
 logger = logging.getLogger(__name__)
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_OPENCLAW_ENV_PATH = Path("/Users/example/.openclaw/.env")
+_OPENCLAW_ENV_PATH = CREDENTIALS_HOME / ".env"
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 FALLBACK_GEMINI_MODEL = "gemini-2.5-flash"
 
@@ -232,7 +233,11 @@ def _compact_system_prompt(
     pay_list = "、".join(m for m in payment_methods if m != "N/A")
     cat_list = "、".join(categories)
 
-    return f"""你是使用者的個人記帳解析引擎。請將使用者的文字、語音或收據圖片精準轉為單一 JSON 物件（只輸出合法 JSON，不要 markdown 圍欄）。
+    private_accounts = "".join(f"- {hint}\n" for hint in prompt_hints("payment_aliases"))
+    report_examples = "".join(f"「{ex}」" for ex in ("這週花多少", "畫上個月報表圖", *prompt_hints("report_examples")))
+    scope_ids = " 或 ".join(s["id"] for s in list_reporting_scopes())
+
+    return f"""你是 {owner_name()} 的個人記帳解析引擎。請將使用者的文字、語音或收據圖片精準轉為單一 JSON 物件（只輸出合法 JSON，不要 markdown 圍欄）。
 
 現在時間（台北）：{today}（週{wd}）{time_now}
 目前鎖定狀態：{lock_str}
@@ -246,9 +251,7 @@ def _compact_system_prompt(
 - 聯邦綠卡：綠卡、聯邦、連邦
 - 星展永續卡：星展、永續卡
 - 華南紅：華南紅、華南洪
-- 合庫-社團：合庫-社團、社團帳戶、公司社團
-- 合庫-家人：合庫-家人、家人帳戶
-- Suica：Suica、西瓜卡
+{private_accounts}- Suica：Suica、西瓜卡
 - 蝦皮：蝦皮、蝦皮錢包、蝦皮帳戶、蝦皮餘額（注意：若同時提到其他卡片如「蝦皮買衛生紙 300 狗卡」，蝦皮是賣場／品項而非付款方式，付款方式應為台新狗卡；僅在明確以蝦皮帳戶／錢包付款時填 蝦皮）
 - 現金：現金、付現
 
@@ -336,8 +339,8 @@ def _compact_system_prompt(
 7. 修改上一筆（如「上一筆改成 350」「上一筆改狗卡」「分類改點心」）：
 {{"intent": "update_last", "transcript": "...", "fields": {{"原幣金額": 350}}}}
 
-8. 查詢報表／圖表（如「這週花多少」「畫上個月報表圖」「社團這個月花多少」）：
-{{"intent": "report", "transcript": "...", "mode": "weekly 或 monthly", "month": "YYYY-MM（選填）", "days": 7, "scope": "personal 或 club 或 all", "want_chart": true}}
+8. 查詢報表／圖表（如{report_examples}）：
+{{"intent": "report", "transcript": "...", "mode": "weekly 或 monthly", "month": "YYYY-MM（選填）", "days": 7, "scope": "{scope_ids}", "want_chart": true}}
 
 9. 查詢目前待收回代墊／待支付清單（如「查代墊」「還有誰欠我錢」「奇萊南華代墊還差多少」）：
 {{"intent": "advance_status", "transcript": "..."}}

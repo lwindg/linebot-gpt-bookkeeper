@@ -1,0 +1,6 @@
+aliases: {"合庫-社團": 合庫-社團, 社團帳戶: 合庫-社團, "合庫-家人": 合庫-家人}
+detection_priority:
+  - {alias: 合庫-社團, canonical: 合庫-社團}
+  - {alias: 社團帳戶, canonical: 合庫-社團}
+  - {alias: 合庫-家人, canonical: 合庫-家人}
+canonical_methods: [合庫-社團, 合庫-家人]

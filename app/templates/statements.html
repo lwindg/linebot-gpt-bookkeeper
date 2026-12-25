@@ -170,7 +170,7 @@
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
         <label class="hint" style="display:inline-flex;align-items:center;gap:5px;">
-          <input id="chkNotifyTg" type="checkbox" checked /> 對帳結果同步推送 @example_bot
+          <input id="chkNotifyTg" type="checkbox" checked /> 對帳結果同步推送 {{ bot_handle }}
         </label>
         <select id="gmailDaysSelect" title="Gmail 消費通知／電子發票掃描天數">
           <option value="3">近 3 天消費信</option>
@@ -195,7 +195,7 @@
       <div class="card-head">
         <div>
           <h2>🧾 第一層：雲端發票 CSV 匯入 ＆ 明細池 <span id="invCount" class="tag sky">0</span></h2>
-          <div class="hint">上傳「雲端發票／發票存摺」匯出的 CSV（或直接傳 CSV 給 @example_bot）：以發票號碼自動去重，重疊區間與已忽略發票會直接略過不重跑 AI</div>
+          <div class="hint">上傳「雲端發票／發票存摺」匯出的 CSV（或直接傳 CSV 給 {{ bot_handle }}）：以發票號碼自動去重，重疊區間與已忽略發票會直接略過不重跑 AI</div>
           <div id="invStatusHint" class="hint" style="margin-top:4px;color:var(--sky);"></div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -361,7 +361,7 @@
     let ACCOUNTS = [];
     let CATEGORIES = [];
     let NECESSITIES = ['必要日常支出', '想吃想買但合理', '療癒性支出', '衝動購物（提醒）', 'N/A'];
-    let PROJECTS = ['日常', '社團'];
+    let PROJECTS = {{ default_projects|tojson }};
     const MODE_DATA = {};
     const SELECTED_PAY = {};
     const SELECTED_MODE = {};
@@ -2050,7 +2050,7 @@
       renderInvoiceImportStatus(st, list.length);
       const tb = document.getElementById('invsTbody');
       if (!list.length) {
-        tb.innerHTML = '<tr><td colspan="6" class="hint">尚無匯入的雲端發票，可於上方選擇 CSV 或直接傳檔給 @example_bot。</td></tr>';
+        tb.innerHTML = '<tr><td colspan="6" class="hint">尚無匯入的雲端發票，可於上方選擇 CSV 或直接傳檔給 {{ bot_handle }}。</td></tr>';
         return;
       }
       const statusTag = (inv) => {

@@ -1,0 +1,19 @@
+# Example. Copy to the private config directory without ".example" and edit there.
+# See docs/PRIVATE_CONFIG.md.
+
+owner_name: "使用者"
+
+telegram:
+  user_id: "1000000001"
+  bot_handle: "@example_bot"
+
+default_projects: []
+
+# Extra Telegram commands, each showing a monthly report for one reporting scope.
+report_commands: []
+#  - {command: club, scope: club, description: "社團收支摘要"}
+
+prompt_hints:
+  payment_aliases: []
+  report_examples: []
+  categorization: []
