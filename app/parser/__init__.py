@@ -108,6 +108,7 @@ def parse(message: str, *, context_date: Optional[datetime] = None) -> Authorita
         extract_transfer_accounts,
         extract_exchange_transfer_details,
     )
+    from app.cashflow_rules import infer_top_up_accounts
     from app.parser.split_items import split_items
     from app.parser.build_envelope import build_envelope
     
@@ -174,6 +175,8 @@ def parse(message: str, *, context_date: Optional[datetime] = None) -> Authorita
         if tx_type in (TransactionType.TRANSFER, TransactionType.CARD_PAYMENT):
             source_account, target_account = extract_transfer_accounts(item_text)
             accounts = {"from": source_account, "to": target_account}
+            if infer_top_up_accounts(item_text):
+                cleaned_item = f"{target_account}儲值"
             if tx_type == TransactionType.TRANSFER:
                 src_amt, src_cur, tgt_amt, tgt_cur = extract_exchange_transfer_details(
                     item_text,

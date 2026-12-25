@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -33,6 +34,7 @@ from app.assistant_cli import (
 )
 from app.gpt.types import BookkeepingEntry
 from app.processor import process_with_parser
+from app.services import audio_guard
 from app.services.kv_store import KVStore
 from app.services.local_ledger import LocalLedger, delete_by_transaction_ids_if_exists
 from app.services.lock_service import LockService
@@ -146,6 +148,13 @@ _MUTATING_INTENTS = frozenset(
         "advance_settle",
     }
 )
+
+# cashflow_type -> (outgoing tx type, category)
+_CASHFLOW_LEGS = {
+    "transfer": ("轉帳", "系統/轉帳"),
+    "withdrawal": ("提款", "系統/提款"),
+    "card_payment": ("轉帳", "系統/繳卡費"),
+}
 
 _STRIP_PUNCT_RE = re.compile(r"[\s。，、！？!?.,;；:：…~～\-_（）()\[\]【】「」『』\"'／/]+")
 
@@ -303,8 +312,14 @@ def _compact_system_prompt(
   ]
 }}
 
-2. 現金流雙分錄（轉帳／提款／繳卡費，例如「合庫繳富邦卡費 8857」「台新提款 5000」）：
-{{"intent": "cashflow", "transcript": "...", "normalized_text": "標準化現金流句（如：合庫繳富邦卡費 8857）"}}
+2. 現金流雙分錄（轉帳／提款／繳卡費／儲值卡加值，例如「合庫繳富邦卡費 8857」「台新提款 5000」「摩斯卡儲值 500 大戶」）：
+{{"intent": "cashflow", "transcript": "...", "cashflow_type": "transfer / withdrawal / card_payment / other", "from_account": "錢從哪個帳戶或卡片出去（從允許的付款方式選，未提則 null）", "to_account": "錢進到哪個帳戶或卡片（從允許的付款方式選，未提則 null）", "amount": 數字, "currency": "TWD（未提則 TWD）", "date": "同一般記帳的日期規則，未提則 null", "item": "精簡品項（如：摩斯卡儲值、合庫繳富邦卡費）", "normalized_text": "標準化現金流句（如：合庫轉帳到台新 Richart 5000）"}}
+- 【儲值卡加值】：替允許付款方式中的儲值工具（MOS 卡／摩斯卡、星巴克隨行卡、Suica、Line Pay、蝦皮）儲值或加值，是 transfer 而非支出：被儲值的卡一律是 to_account，另一個付款工具一律是 from_account，與語序無關。
+  例：「摩斯卡儲值 500 元大戶」→ cashflow_type "transfer"、from_account "大戶信用卡"、to_account "MOS 卡"、amount 500、item "摩斯卡儲值"。
+- 悠遊卡加值／自動加值例外：視為交通支出（分類 交通/車資，付款方式為出錢的卡片），用 bookkeeping。
+- 替不在允許付款方式中的服務儲值（遊戲點數、eTag、OpenRouter 等）仍是一般支出，用 bookkeeping。
+- 用儲值卡買東西（如「摩斯早餐 205 摩斯卡」）是一般支出，用 bookkeeping。
+- 轉帳給他人、換匯或收入類現金流：cashflow_type 填 "other"，內容寫在 normalized_text。
 
 3. 設定／切換會話鎖定（如「鎖定玉山行程」「切到日本健行」「先鎖定付款現金」「鎖幣別日圓」）：
 {{"intent": "lock_set", "transcript": "...", "payment": "選填", "project": "選填", "currency": "選填"}}
@@ -470,10 +485,15 @@ class FastBookkeeper:
     ) -> FastBookkeeperResult:
         if not audio_bytes:
             return FastBookkeeperResult(status="error", intent="error", reply_text="收到的語音檔是空的。")
+        has_caption = bool((caption or "").strip())
+        if not has_caption and audio_guard.is_silent(audio_bytes):
+            return self._make_cancel_result(transcript="", used_model="local-guard", reason="noise_or_empty")
+
         sys_prompt = self._build_context_prompt(user_id)
         b64 = base64.b64encode(audio_bytes).decode("ascii")
+        audio_part = {"inlineData": {"mimeType": mime_type, "data": b64}}
         parts: list[dict[str, Any]] = [
-            {"inlineData": {"mimeType": mime_type, "data": b64}},
+            audio_part,
             {
                 "text": (
                     "請先完整聽寫這段語音成繁體中文放到 transcript，再依照系統規則校正專詞並輸出對應 JSON。"
@@ -483,14 +503,71 @@ class FastBookkeeper:
                 )
             },
         ]
-        parsed, used_model = self._call_gemini(system_prompt=sys_prompt, user_parts=parts)
+        # Verify in parallel so the extra call adds little latency.
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            heard = None if has_caption else pool.submit(
+                self._call_gemini,
+                system_prompt=audio_guard.TRANSCRIBE_PROMPT,
+                user_parts=[audio_part, {"text": "Is there human speech in this clip? Transcribe it if so."}],
+            )
+            parsed, used_model = self._call_gemini(system_prompt=sys_prompt, user_parts=parts)
+            if heard is not None:
+                rejected = self._reject_unverified_speech(parsed, heard, used_model=used_model)
+                if rejected is not None:
+                    return rejected
+        finally:
+            pool.shutdown(wait=False)
         return self._dispatch(
             parsed,
             user_id=user_id,
             used_model=used_model,
             dry_run=dry_run,
             is_audio=True,
-            has_caption=bool((caption or "").strip()),
+            has_caption=has_caption,
+        )
+
+    def _reject_unverified_speech(
+        self,
+        parsed: dict[str, Any],
+        heard: Future[tuple[dict[str, Any], str]],
+        *,
+        used_model: str,
+    ) -> FastBookkeeperResult | None:
+        """Return a no-write result unless an independent transcription backs up `parsed`."""
+        transcript = str(parsed.get("transcript") or "").strip()
+        # These never write: _dispatch already turns them into a cancel.
+        if (
+            str(parsed.get("intent") or "").strip().lower() in ("cancel", "ignore", "noop")
+            or _is_empty_or_noise_transcript(transcript)
+            or _is_cancel_utterance(transcript)
+        ):
+            return None
+
+        try:
+            verdict, _model = heard.result()
+        except Exception as exc:
+            logger.warning("Speech verification failed (%s)", type(exc).__name__)
+            return FastBookkeeperResult(
+                status="clarify",
+                intent="clarify",
+                reply_text="⚠️ 無法確認語音內容，未寫入。請再試一次。",
+                transcript=transcript,
+                model=used_model,
+            )
+
+        heard_text = str(verdict.get("transcript") or "").strip()
+        if verdict.get("has_speech") is False or _is_empty_or_noise_transcript(heard_text):
+            return self._make_cancel_result(transcript="", used_model=used_model, reason="noise_or_empty")
+        if audio_guard.transcripts_agree(transcript, heard_text):
+            return None
+        logger.info("Rejected audio: transcripts disagree")
+        return FastBookkeeperResult(
+            status="clarify",
+            intent="clarify",
+            reply_text="⏹️ 沒聽清楚，未寫入。若是誤按可忽略，要記帳請再說一次。",
+            model=used_model,
+            data={"reason": "transcript_mismatch"},
         )
 
     def handle_image(
@@ -700,6 +777,48 @@ class FastBookkeeper:
             data={"transaction_ids": tx_ids, "count": len(entries), "entries": [_entry_to_dict(e) for e in entries]},
         )
 
+    @staticmethod
+    def _build_cashflow_entries(parsed: dict[str, Any], *, fallback_text: str, user_id: str) -> list[BookkeepingEntry]:
+        """Build both legs of a cashflow; raise ValueError with a user-facing message if unclear."""
+        kind = str(parsed.get("cashflow_type") or "").strip().lower()
+        source = normalize_payment_method(str(parsed.get("from_account") or ""))
+        target = normalize_payment_method(str(parsed.get("to_account") or ""))
+        if kind == "withdrawal" and not target:
+            target = "日圓現金" if "日圓" in source else "現金"
+
+        if kind in _CASHFLOW_LEGS and source and target and source != target and parsed.get("amount"):
+            out_type, category = _CASHFLOW_LEGS[kind]
+            shared = {
+                "日期": parsed.get("date"),
+                "品項": str(parsed.get("item") or "").strip() or f"{source} → {target}",
+                "原幣別": parsed.get("currency") or "TWD",
+                "原幣金額": parsed["amount"],
+                "分類": category,
+                "必要性": "N/A",
+            }
+            try:
+                return _build_entries_for_ingest(
+                    [
+                        {**shared, "交易類型": out_type, "付款方式": source},
+                        {**shared, "交易類型": "收入", "付款方式": target},
+                    ],
+                    user_id=user_id,
+                )
+            except ValueError as exc:
+                raise ValueError(f"欄位確認失敗：{exc}") from exc
+
+        need_more = "無法確認這筆轉帳，未寫入。請補充來源帳戶、目標帳戶與金額（如：大戶轉帳到摩斯卡 500）。"
+        norm_text = str(parsed.get("normalized_text") or fallback_text or "").strip()
+        if not norm_text:
+            raise ValueError(need_more)
+        res = process_with_parser(norm_text, skip_gpt=True, user_id=user_id)
+        if res.intent == "error" or not res.entries:
+            raise ValueError(res.error_message or need_more)
+        # The parser re-detects intent by keyword and treats anything it misses as an expense.
+        if res.intent != "cashflow_intents":
+            raise ValueError(need_more)
+        return list(res.entries)
+
     def _exec_cashflow(
         self,
         parsed: dict[str, Any],
@@ -709,21 +828,17 @@ class FastBookkeeper:
         used_model: str,
         dry_run: bool,
     ) -> FastBookkeeperResult:
-        norm_text = str(parsed.get("normalized_text") or transcript or "").strip()
-        if not norm_text:
-            return FastBookkeeperResult(status="clarify", intent="cashflow", reply_text="請補充轉帳／提款／繳卡費的帳戶與金額。", transcript=transcript, model=used_model)
-
-        res = process_with_parser(norm_text, skip_gpt=True, user_id=user_id)
-        if res.intent == "error" or not res.entries:
+        try:
+            entries = self._build_cashflow_entries(parsed, fallback_text=transcript, user_id=user_id)
+        except ValueError as exc:
             return FastBookkeeperResult(
                 status="clarify",
                 intent="cashflow",
-                reply_text=res.error_message or "無法解析現金流轉帳內容，請補充來源帳戶、目標帳戶與金額。",
+                reply_text=str(exc),
                 transcript=transcript,
                 model=used_model,
             )
 
-        entries = list(res.entries)
         if dry_run:
             reply = self._format_created_reply(entries, transcript=transcript, dry_run=True)
             return FastBookkeeperResult(

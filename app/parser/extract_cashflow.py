@@ -8,7 +8,7 @@ Cashflow Intent Extraction (T012)
 
 import re
 from typing import Optional, Tuple
-from app.cashflow_rules import infer_transfer_accounts
+from app.cashflow_rules import infer_top_up_accounts, infer_transfer_accounts
 
 # 現金流關鍵字定義
 _CASHFLOW_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -30,6 +30,9 @@ def detect_cashflow_intent(text: str) -> Optional[str]:
     """
     if not text:
         return None
+
+    if infer_top_up_accounts(text):
+        return "transfer"
 
     # 換匯/換幣：只有在可辨識出來源與目標帳戶時，才視為 transfer，
     # 避免把一般語句（例如「換新鞋」）誤判為現金流。

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Optional
 
@@ -64,6 +65,13 @@ _ACCOUNT_ALIASES: tuple[tuple[str, str], ...] = (
     ("flygo", "FlyGo 信用卡"),
     ("fly go", "FlyGo 信用卡"),
     ("suica", "Suica"),
+    ("mos 卡", "MOS 卡"),
+    ("mos卡", "MOS 卡"),
+    ("摩斯卡", "MOS 卡"),
+    ("悠遊卡", "悠遊卡"),
+    ("星巴克隨行卡", "星巴克"),
+    ("隨行卡", "星巴克"),
+    ("星巴克", "星巴克"),
     ("蝦皮錢包", "蝦皮"),
     ("蝦皮帳戶", "蝦皮"),
     ("蝦皮餘額", "蝦皮"),
@@ -125,6 +133,45 @@ def _detect_accounts(message: str) -> list[str]:
     return [m[2] for m in filtered_matches]
 
 
+# Balances whose later spending is booked separately, so topping them up is a transfer.
+# 悠遊卡 is deliberately absent: its top-ups are booked as transport expenses.
+_TOP_UP_CARDS = frozenset({"MOS 卡", "星巴克", "Suica"})
+# These are also shops or payment tools, so they only count right next to the keyword.
+_TOP_UP_WALLETS = {
+    "Line Pay": r"line\s*(?:pay|bank)?",
+    "蝦皮": r"(?:蝦皮(?:錢包|帳戶)?|shopee\s*pay)",
+}
+# "儲值金" / "儲值卡" name a balance being spent, not a top-up.
+_TOP_UP_KEYWORD = r"(?:儲值|加值)(?![金卡])"
+
+
+def infer_top_up_accounts(message: str) -> tuple[str, str] | None:
+    """Return (source, stored-value account) for a top-up, whatever the word order."""
+    text = (message or "").lower()
+    # Several items in one message must not collapse into a single transfer.
+    if not re.search(_TOP_UP_KEYWORD, text) or re.search(r"[，,、;；\n]", text):
+        return None
+
+    accounts = list(dict.fromkeys(_detect_accounts(text)))
+    if "現金" in text and "日圓現金" not in accounts:
+        accounts.append("現金")
+    if len(accounts) != 2:
+        return None
+
+    targets = [a for a in accounts if a in _TOP_UP_CARDS]
+    if not targets:
+        targets = [
+            a
+            for a in accounts
+            if a in _TOP_UP_WALLETS
+            and re.search(rf"{_TOP_UP_WALLETS[a]}\s*{_TOP_UP_KEYWORD}|{_TOP_UP_KEYWORD}\s*{_TOP_UP_WALLETS[a]}", text)
+        ]
+    if len(targets) != 1:
+        return None
+    source = next(a for a in accounts if a != targets[0])
+    return source, targets[0]
+
+
 def infer_transfer_mode(message: str) -> str:
     """
     Infer transfer mode from user message.
@@ -133,6 +180,9 @@ def infer_transfer_mode(message: str) -> str:
         "person" or "account"
     """
     text = message or ""
+    if infer_top_up_accounts(text):
+        return "account"
+
     if any(token in text for token in ("轉給", "匯給", "付給", "給")):
         return "person"
 
@@ -148,6 +198,10 @@ def infer_transfer_mode(message: str) -> str:
 
 
 def infer_transfer_accounts(message: str) -> tuple[Optional[str], Optional[str]]:
+    top_up = infer_top_up_accounts(message)
+    if top_up:
+        return top_up
+
     accounts = _detect_accounts(message)
     if not accounts:
         return None, None

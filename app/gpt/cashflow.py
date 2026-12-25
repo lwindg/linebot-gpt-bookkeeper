@@ -5,6 +5,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from app.cashflow_rules import (
+    infer_top_up_accounts,
     infer_transfer_accounts,
     infer_transfer_mode,
     normalize_cashflow_payment_method,
@@ -83,6 +84,8 @@ def parse_semantic_date(date_str: str, taipei_tz: ZoneInfo) -> str:
 
 def detect_cashflow_intent(message: str) -> str | None:
     text = message or ""
+    if infer_top_up_accounts(text):
+        return "transfer"
     for intent_type, keywords in _CASHFLOW_KEYWORDS:
         if any(keyword in text for keyword in keywords):
             return intent_type
